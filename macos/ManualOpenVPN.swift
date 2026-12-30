@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Security
@@ -8,6 +9,10 @@ struct ManualOpenVPN {
   var tcp = false
   private(set) var caName = ""
   private var ca: Data?
+  var caDigestHex: String {
+    guard let ca else { return "" }
+    return SHA256.hash(data: ca).map { String(format: "%02x", $0) }.joined()
+  }
 
   mutating func selectCA(_ url: URL) throws {
     let invalid = AppMessage("manual.invalidCA")

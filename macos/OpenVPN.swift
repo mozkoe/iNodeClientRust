@@ -1,5 +1,7 @@
 import Combine
+import CryptoKit
 import Foundation
+import Security
 
 /// Short-lived input for the bundled engine. Neither payload nor credentials
 /// belong to the stored reference, preview, diagnostics or user defaults.
@@ -47,6 +49,54 @@ struct OpenVPNProfileItem: Identifiable {
   var fileName: String { URL(fileURLWithPath: path, isDirectory: false).lastPathComponent }
 }
 
+private struct OpenVPNKeychainVault: ProfileVault {
+  private func item(_ id: UUID) -> [CFString: Any] {
+    [
+      kSecClass: kSecClassGenericPassword,
+      kSecAttrService: "iNodeClientRust.openvpn.\(id.uuidString)",
+      kSecAttrSynchronizable: false,
+    ]
+  }
+
+  private func check(_ status: OSStatus) throws {
+    guard status == errSecSuccess else {
+      throw AppMessage("profile.keychainAccess", String(status))
+    }
+  }
+
+  func read(id: UUID, account: String) throws -> String {
+    var query = item(id)
+    query[kSecAttrAccount] = account
+    query[kSecReturnData] = true
+    query[kSecMatchLimit] = kSecMatchLimitOne
+    var result: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    if status == errSecItemNotFound { return "" }
+    try check(status)
+    guard let data = result as? Data, let value = String(data: data, encoding: .utf8) else {
+      throw AppMessage("profile.keychainRead")
+    }
+    return value
+  }
+
+  func write(id: UUID, account: String, password: String) throws {
+    let query = item(id)
+    let update: [CFString: Any] = [kSecAttrAccount: account, kSecValueData: Data(password.utf8)]
+    let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+    if status == errSecItemNotFound {
+      let attributes = query.merging(update) { _, new in new }
+      try check(SecItemAdd(attributes as CFDictionary, nil))
+    } else {
+      try check(status)
+    }
+  }
+
+  func delete(id: UUID) throws {
+    let status = SecItemDelete(item(id) as CFDictionary)
+    if status != errSecItemNotFound { try check(status) }
+  }
+}
+
 @MainActor
 final class OpenVPN: ObservableObject {
   @Published private(set) var selected: Bool
@@ -78,6 +128,8 @@ final class OpenVPN: ObservableObject {
     }
   }
   @Published var password = ""
+  @Published var saveUsername = true
+  @Published var savePassword = false
   @Published var reconnect: Bool {
     didSet { defaults?.set(reconnect, forKey: "OpenVPNReconnect") }
   }
@@ -94,6 +146,9 @@ final class OpenVPN: ObservableObject {
     var name: String
     let path: String
     let digest: Data
+    var username: String?
+    var saveUsername: Bool?
+    var savePassword: Bool?
     var url: URL { URL(fileURLWithPath: path, isDirectory: false) }
   }
 
@@ -120,15 +175,22 @@ final class OpenVPN: ObservableObject {
   private static let profilesKey = "OpenVPNProfiles.v1"
   private static let selectedProfileKey = "OpenVPNSelectedProfile.v1"
   private static let manualNameKey = "OpenVPNManualName"
+  private static let manualUsernameKey = "OpenVPNManualUsername"
+  private static let manualSaveUsernameKey = "OpenVPNManualSaveUsername"
+  private static let manualSavePasswordKey = "OpenVPNManualSavePassword"
+  private static let manualAccountKey = "OpenVPNManualVaultAccount"
+  private static let manualVaultID = UUID(uuidString: "00000000-0000-4000-8000-000000000001")!
   private static let defaultProtocolKey = "DefaultVPNProtocol"
   private let defaults: UserDefaults?
+  private let vault: ProfileVault
   private var entries: [SavedEntry] = []
   private weak var pendingImport: ImportCandidate? {
     willSet { pendingImport?.releaseRequest() }
   }
 
-  init(defaults: UserDefaults? = .standard) {
+  init(defaults: UserDefaults? = .standard, vault: ProfileVault? = nil) {
     self.defaults = defaults
+    self.vault = vault ?? OpenVPNKeychainVault()
     reconnect = defaults?.object(forKey: "OpenVPNReconnect") as? Bool ?? true
     manualName = Self.sanitizedStoredName(defaults?.string(forKey: Self.manualNameKey)) ?? ""
     let resolvedDefault: DefaultVPNProtocol
@@ -148,6 +210,7 @@ final class OpenVPN: ObservableObject {
       selected = resolvedDefault.isOpenVPN
     }
     restoreSavedProfiles()
+    loadActiveCredentialFields()
   }
 
   private static func sanitizedStoredName(_ raw: String?) -> String? {
@@ -166,6 +229,145 @@ final class OpenVPN: ObservableObject {
       throw AppMessage("profile.invalidText")
     }
     return trimmed
+  }
+
+  private func activeEntry() -> SavedEntry? {
+    guard !useManual, let id = selectedProfileID else { return nil }
+    return entries.first(where: { $0.id == id })
+  }
+
+  private func loadActiveCredentialFields() {
+    password = ""
+    if let entry = activeEntry() {
+      saveUsername = entry.saveUsername ?? true
+      savePassword = saveUsername && (entry.savePassword ?? false)
+      username = saveUsername ? (entry.username ?? "") : ""
+    } else {
+      saveUsername = defaults?.object(forKey: Self.manualSaveUsernameKey) as? Bool ?? true
+      savePassword =
+        saveUsername && (defaults?.object(forKey: Self.manualSavePasswordKey) as? Bool ?? false)
+      username = saveUsername ? (defaults?.string(forKey: Self.manualUsernameKey) ?? "") : ""
+    }
+  }
+
+  private func currentVaultIdentity() -> (id: UUID, account: String)? {
+    let user = username
+    guard !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    if let entry = activeEntry() {
+      let digestHex = entry.digest.map { String(format: "%02x", $0) }.joined()
+      let material = [entry.path, digestHex, user].joined(separator: "\0")
+      let hash = Data(SHA256.hash(data: Data(material.utf8))).base64EncodedString()
+      return (entry.id, hash)
+    }
+    guard useManual, !manual.gateway.isEmpty, !manual.caDigestHex.isEmpty else { return nil }
+    let material = [
+      manual.gateway, manual.tcp ? "tcp" : "udp", manual.caDigestHex, user,
+    ].joined(separator: "\0")
+    let hash = Data(SHA256.hash(data: Data(material.utf8))).base64EncodedString()
+    return (Self.manualVaultID, hash)
+  }
+
+  private func hasSavedPasswordIdentity() -> Bool {
+    guard saveUsername && savePassword, let identity = currentVaultIdentity() else { return false }
+    if let entry = activeEntry() {
+      return entry.saveUsername == true && entry.savePassword == true
+        && (entry.username ?? "").utf8.elementsEqual(username.utf8)
+    }
+    let storedSaveUser = defaults?.object(forKey: Self.manualSaveUsernameKey) as? Bool ?? false
+    let storedSavePass = defaults?.object(forKey: Self.manualSavePasswordKey) as? Bool ?? false
+    let storedAccount = defaults?.string(forKey: Self.manualAccountKey)
+    return storedSaveUser && storedSavePass && storedAccount == identity.account
+  }
+
+  var hasUnsavedCredentialChanges: Bool {
+    guard requiresCredentials else { return false }
+    if let entry = activeEntry() {
+      let baseSaveUser = entry.saveUsername ?? true
+      let baseSavePass = baseSaveUser && (entry.savePassword ?? false)
+      let baseUser = baseSaveUser ? (entry.username ?? "") : ""
+      return saveUsername != baseSaveUser || savePassword != baseSavePass
+        || !username.utf8.elementsEqual(baseUser.utf8)
+    }
+    let baseSaveUser = defaults?.object(forKey: Self.manualSaveUsernameKey) as? Bool ?? true
+    let baseSavePass =
+      baseSaveUser && (defaults?.object(forKey: Self.manualSavePasswordKey) as? Bool ?? false)
+    let baseUser = baseSaveUser ? (defaults?.string(forKey: Self.manualUsernameKey) ?? "") : ""
+    return saveUsername != baseSaveUser || savePassword != baseSavePass
+      || !username.utf8.elementsEqual(baseUser.utf8)
+  }
+
+  func loadSavedPassword() throws -> String {
+    guard requiresCredentials, hasSavedPasswordIdentity(), let identity = currentVaultIdentity()
+    else { return "" }
+    return try vault.read(id: identity.id, account: identity.account)
+  }
+
+  func saveCredentials(passwordFromVault: Bool = false) throws {
+    guard requiresCredentials else { return }
+    let effectiveSavePassword = saveUsername && savePassword
+    let effectiveUsername = saveUsername ? username : ""
+    if effectiveUsername.utf8.count > 1024
+      || effectiveUsername.rangeOfCharacter(from: .controlCharacters) != nil
+    {
+      throw AppMessage("profile.invalidText")
+    }
+    if effectiveSavePassword && effectiveUsername.trimmingCharacters(in: .whitespaces).isEmpty {
+      throw AppMessage("profile.usernameRequired")
+    }
+    if effectiveSavePassword && !passwordFromVault && password.isEmpty
+      && !hasSavedPasswordIdentity()
+    {
+      throw AppMessage("profile.passwordRequired")
+    }
+    if let entry = activeEntry(), let idx = entries.firstIndex(where: { $0.id == entry.id }) {
+      let hadSavedPassword = entry.savePassword == true
+      if effectiveSavePassword {
+        guard let identity = currentVaultIdentity() else {
+          throw AppMessage("profile.usernameRequired")
+        }
+        if !passwordFromVault && !password.isEmpty {
+          try vault.write(id: identity.id, account: identity.account, password: password)
+        }
+      } else if hadSavedPassword {
+        try vault.delete(id: entry.id)
+      }
+      entries[idx].saveUsername = saveUsername
+      entries[idx].savePassword = effectiveSavePassword
+      entries[idx].username = effectiveUsername.isEmpty ? nil : effectiveUsername
+      if !saveUsername {
+        savePassword = false
+      }
+      persistEntries()
+      changed?()
+    } else if useManual {
+      let hadSavedPassword = defaults?.object(forKey: Self.manualSavePasswordKey) as? Bool ?? false
+      if effectiveSavePassword {
+        guard let identity = currentVaultIdentity() else {
+          throw AppMessage(
+            manual.gateway.isEmpty ? "profile.invalidGateway" : "manual.caRequired")
+        }
+        if !passwordFromVault && !password.isEmpty {
+          try vault.write(id: identity.id, account: identity.account, password: password)
+        }
+        defaults?.set(identity.account, forKey: Self.manualAccountKey)
+      } else {
+        if hadSavedPassword {
+          try vault.delete(id: Self.manualVaultID)
+        }
+        defaults?.removeObject(forKey: Self.manualAccountKey)
+      }
+      defaults?.set(saveUsername, forKey: Self.manualSaveUsernameKey)
+      defaults?.set(effectiveSavePassword, forKey: Self.manualSavePasswordKey)
+      if effectiveUsername.isEmpty {
+        defaults?.removeObject(forKey: Self.manualUsernameKey)
+      } else {
+        defaults?.set(effectiveUsername, forKey: Self.manualUsernameKey)
+      }
+      if !saveUsername {
+        savePassword = false
+      }
+      changed?()
+    }
   }
 
   private func restoreSavedProfiles() {
@@ -225,6 +427,7 @@ final class OpenVPN: ObservableObject {
           OpenVPNProfileItem(
             id: entry.id, name: entry.name, path: entry.path, profile: profile))
       } catch {
+        try? vault.delete(id: entry.id)
         hadFailure = true
       }
     }
@@ -301,9 +504,8 @@ final class OpenVPN: ObservableObject {
 
   func setManual(_ enabled: Bool) {
     guard useManual != enabled, enabled || selectedProfileID != nil else { return }
-    password = ""
-    username = ""
     useManual = enabled
+    loadActiveCredentialFields()
     persistSelection()
     changed?()
   }
@@ -312,11 +514,10 @@ final class OpenVPN: ObservableObject {
     if let id {
       guard profiles.contains(where: { $0.id == id }) else { return }
       guard useManual || selectedProfileID != id else { return }
-      password = ""
-      username = ""
       selectedProfileID = id
       useManual = false
       restoreError = nil
+      loadActiveCredentialFields()
       persistSelection()
       changed?()
     } else {
@@ -388,8 +589,14 @@ final class OpenVPN: ObservableObject {
     let targetID: UUID
     if let idx = nextEntries.firstIndex(where: { $0.path == saved.path }) {
       let existing = nextEntries[idx]
+      let digestChanged = existing.digest != saved.digest
+      if digestChanged && existing.savePassword == true {
+        try? vault.delete(id: existing.id)
+      }
       let updated = SavedEntry(
-        id: existing.id, name: existing.name, path: saved.path, digest: saved.digest)
+        id: existing.id, name: existing.name, path: saved.path, digest: saved.digest,
+        username: existing.username, saveUsername: existing.saveUsername,
+        savePassword: digestChanged ? false : existing.savePassword)
       nextEntries[idx] = updated
       if let itemIdx = nextProfiles.firstIndex(where: { $0.id == existing.id }) {
         nextProfiles[itemIdx] = OpenVPNProfileItem(
@@ -414,11 +621,10 @@ final class OpenVPN: ObservableObject {
     defaults?.removeObject(forKey: Self.legacyReferenceKey)
     entries = nextEntries
     profiles = nextProfiles
-    password = ""
-    username = ""
     selectedProfileID = targetID
     useManual = false
     restoreError = nil
+    loadActiveCredentialFields()
     persistSelection()
     changed?()
   }
@@ -427,12 +633,14 @@ final class OpenVPN: ObservableObject {
     pendingImport = nil
     let target = id ?? selectedProfileID
     guard let target else {
-      password = ""
-      username = ""
       useManual = true
+      loadActiveCredentialFields()
       restoreError = nil
       changed?()
       return
+    }
+    if entries.contains(where: { $0.id == target && $0.savePassword == true }) {
+      try? vault.delete(id: target)
     }
     entries.removeAll { $0.id == target }
     profiles.removeAll { $0.id == target }
@@ -444,8 +652,7 @@ final class OpenVPN: ObservableObject {
     }
     persistEntries()
     persistSelection()
-    password = ""
-    username = ""
+    loadActiveCredentialFields()
     restoreError = nil
     changed?()
   }

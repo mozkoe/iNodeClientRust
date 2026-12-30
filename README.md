@@ -19,7 +19,7 @@ See [compatibility & test scope](docs/compatibility.md) for protocol limits, sec
 ## Usage Notes
 
 - **H3C certificate verification**: Defaults to **Do Not Verify** (matching Intel iNode's `VERIFYSERVER=0`) for trusted intranets. Switch to **System Trust** or **Certificate or Fingerprint** in **Settings → H3C SSL** when needed (Keychain entries are isolated per mode).
-- **Credentials**: H3C passwords are stored in macOS Keychain only when both **Save account** and **Save password** are checked; OpenVPN passwords and private keys are never saved.
+- **Credentials**: Both H3C SSL and OpenVPN store passwords in macOS Keychain only when **Save account** and **Save password** are checked; private keys and config files are never written to preferences or Keychain.
 - **Tabs & language**: Launch restores the last used VPN mode; setting a default protocol in **Settings → General** places that tab first. Switch between English and Simplified Chinese anytime in **Settings → General**.
 - **Menu bar**: Closing the window keeps the tunnel active; disconnect from the menu bar or quit the app to tear down the interface.
 

@@ -42,6 +42,10 @@ struct ClientView: View {
   @State private var editedPassword = false
   @State private var fromVault = false
   @State private var keychainNeedsAuthorization = false
+  @State private var openVPNVaultLoaded = false
+  @State private var openVPNFromVault = false
+  @State private var openVPNEditedPassword = false
+  @State private var openVPNKeychainNeedsAuthorization = false
   @State private var pendingLogin: FirstLogin?
   private var usesDefaultName: Bool {
     !saved && profile.name == baseline.name
@@ -49,6 +53,9 @@ struct ClientView: View {
   }
   private var saved: Bool { store.profiles.contains(where: { $0.id == profile.id }) }
   private var hasProfileChanges: Bool { profile != baseline || editedPassword }
+  private var hasOpenVPNChanges: Bool {
+    openVPN.requiresCredentials && (openVPN.hasUnsavedCredentialChanges || openVPNEditedPassword)
+  }
 
   private func select(_ item: VPNProfile, force: Bool = false) {
     passwordVisible = false
@@ -99,6 +106,53 @@ struct ClientView: View {
     } else {
       vaultLoaded = false
       loadVault(manual: true)
+    }
+  }
+
+  private func loadOpenVPNVault(manual: Bool = false) {
+    guard !openVPNVaultLoaded else { return }
+    openVPNVaultLoaded = true
+    do {
+      let loaded = try openVPN.loadSavedPassword()
+      openVPN.password = loaded
+      openVPNFromVault = !loaded.isEmpty
+      openVPNEditedPassword = false
+      openVPNKeychainNeedsAuthorization = false
+      if manual {
+        engine.notice(openVPNFromVault ? AppMessage("client.keychainLoaded") : nil)
+      }
+    } catch {
+      let message = AppMessage(error: error)
+      openVPNKeychainNeedsAuthorization = message.key == "profile.keychainAccess"
+      engine.notice(message, error: true)
+    }
+  }
+
+  private func authorizeOpenVPNKeychain() {
+    guard !engine.active, openVPN.selected else { return }
+    passwordVisible = false
+    if openVPNKeychainNeedsAuthorization && openVPN.password.isEmpty {
+      openVPNVaultLoaded = false
+      loadOpenVPNVault(manual: true)
+    } else if openVPN.savePassword && !openVPN.password.isEmpty {
+      _ = saveOpenVPN()
+    } else {
+      openVPNVaultLoaded = false
+      loadOpenVPNVault(manual: true)
+    }
+  }
+
+  private func saveOpenVPN(silent: Bool = false) -> Bool {
+    passwordVisible = false
+    do {
+      try openVPN.saveCredentials(passwordFromVault: openVPNFromVault)
+      openVPNEditedPassword = false
+      openVPNKeychainNeedsAuthorization = false
+      if !silent { engine.notice(AppMessage("client.saved")) }
+      return true
+    } catch {
+      engine.notice(AppMessage(error: error), error: true)
+      return false
     }
   }
 
@@ -316,6 +370,11 @@ struct ClientView: View {
         }
         do {
           try openVPN.commitImport(candidate)
+          openVPNVaultLoaded = false
+          openVPNFromVault = false
+          openVPNEditedPassword = false
+          openVPNKeychainNeedsAuthorization = false
+          loadOpenVPNVault()
         } catch { engine.notice(OpenVPN.message(for: error), error: true) }
       }
     } catch { engine.notice((error as? AppMessage) ?? OpenVPN.message(for: error), error: true) }
@@ -329,7 +388,12 @@ struct ClientView: View {
     showingLog = false
     engine.clearCheck()
     openVPN.selectProtocol(choice)
-    if !choice { loadVault() }
+    if choice {
+      openVPNVaultLoaded = false
+      loadOpenVPNVault()
+    } else {
+      loadVault()
+    }
     showLoadError()
   }
 
@@ -371,10 +435,10 @@ struct ClientView: View {
       }
       .id(openVPN.defaultProtocol)
       .pickerStyle(.segmented).labelsHidden().controlSize(.large).fixedSize()
-      .disabled(engine.active).padding(.top, 16)
+      .disabled(engine.active).padding(.top, 14)
       connectionPanel.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    .frame(minWidth: 440, maxWidth: .infinity, minHeight: 576, maxHeight: .infinity, alignment: .top)
+    .frame(minWidth: 440, maxWidth: .infinity, minHeight: 532, maxHeight: .infinity, alignment: .top)
     .background(Color(red: 0.96, green: 0.97, blue: 0.99))
     .foregroundStyle(ink).tint(blue)
     .environment(\.colorScheme, .light)
@@ -390,74 +454,83 @@ struct ClientView: View {
           online: engine.online,
           onBack: (!engine.active && showingLog) ? { showingLog = false } : nil)
       } else if openVPN.selected {
-        VStack(spacing: 14) {
-          openVPNForm
+        ScrollView(.vertical) {
+          VStack(spacing: 12) {
+            openVPNForm
+          }
+          .frame(maxWidth: .infinity, alignment: .top)
         }
+        .scrollIndicators(.never)
+        .scrollBounceBehavior(.basedOnSize)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
       } else {
-        VStack(spacing: 14) {
-          scenes
-          VStack(spacing: 0) {
-            row("globe", L("client.gateway")) {
-              TextField("vpn.example.com:443", text: field(\.gateway)).accessibilityLabel(
-                L("client.gateway"))
+        ScrollView(.vertical) {
+          VStack(spacing: 12) {
+            scenes
+            VStack(spacing: 0) {
+              row("globe", L("client.gateway")) {
+                TextField("vpn.example.com:443", text: field(\.gateway)).accessibilityLabel(
+                  L("client.gateway"))
+              }
+              separator
+              row("person", L("client.user")) {
+                TextField(L("client.userPlaceholder"), text: field(\.username)).textContentType(
+                  .username
+                )
+                .accessibilityLabel(L("client.user"))
+              }
+              separator
+              row("key", L("client.password")) {
+                PasswordInput(
+                  text: Binding(
+                    get: { password },
+                    set: {
+                      password = $0
+                      fromVault = false
+                      keychainNeedsAuthorization = false
+                      pendingLogin = nil
+                      editedPassword = true
+                      engine.notice()
+                    }),
+                  visible: $passwordVisible,
+                  submit: { start(verify: false) }
+                )
+              }
+              separator
+              row("square.stack.3d.up", L("client.domain")) {
+                TextField(L("client.optional"), text: field(\.domain)).accessibilityLabel(
+                  L("client.domain"))
+              }
             }
-            separator
-            row("person", L("client.user")) {
-              TextField(L("client.userPlaceholder"), text: field(\.username)).textContentType(
-                .username
-              )
-              .accessibilityLabel(L("client.user"))
+            .background(.white, in: RoundedRectangle(cornerRadius: 13))
+            .overlay(RoundedRectangle(cornerRadius: 13).stroke(rule))
+            .disabled(engine.active)
+            HStack(spacing: 14) {
+              Toggle(L("client.saveUser"), isOn: $profile.saveUsername)
+                .onChange(of: profile.saveUsername) { _, value in
+                  if !value { profile.savePassword = false }
+                }
+              Toggle(L("client.savePassword"), isOn: $profile.savePassword)
+                .help(L("client.keychain")).disabled(!profile.saveUsername)
+                .onChange(of: profile.savePassword) { _, value in
+                  if !value { keychainNeedsAuthorization = false }
+                }
+              Spacer()
+              if keychainNeedsAuthorization && password.isEmpty && !engine.active {
+                Button(action: authorizeKeychain) {
+                  Label(L("client.authorizeKeychain"), systemImage: "key.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                }
+                .buttonStyle(.plain).foregroundStyle(blue).fixedSize()
+              }
             }
-            separator
-            row("key", L("client.password")) {
-              PasswordInput(
-                text: Binding(
-                  get: { password },
-                  set: {
-                    password = $0
-                    fromVault = false
-                    keychainNeedsAuthorization = false
-                    pendingLogin = nil
-                    editedPassword = true
-                    engine.notice()
-                  }),
-                visible: $passwordVisible,
-                submit: { start(verify: false) }
-              )
-            }
-            separator
-            row("square.stack.3d.up", L("client.domain")) {
-              TextField(L("client.optional"), text: field(\.domain)).accessibilityLabel(
-                L("client.domain"))
-            }
+            .toggleStyle(.checkbox).font(.system(size: 13)).disabled(engine.active)
           }
-          .background(.white, in: RoundedRectangle(cornerRadius: 13))
-          .overlay(RoundedRectangle(cornerRadius: 13).stroke(rule))
-          .disabled(engine.active)
-          HStack(spacing: 18) {
-            Spacer(minLength: 0)
-            Toggle(L("client.saveUser"), isOn: $profile.saveUsername)
-              .onChange(of: profile.saveUsername) { _, value in
-                if !value { profile.savePassword = false }
-              }
-            Toggle(L("client.savePassword"), isOn: $profile.savePassword)
-              .help(L("client.keychain")).disabled(!profile.saveUsername)
-              .onChange(of: profile.savePassword) { _, value in
-                if !value { keychainNeedsAuthorization = false }
-              }
-            if keychainNeedsAuthorization && password.isEmpty && !engine.active {
-              Button(action: authorizeKeychain) {
-                Label(L("client.authorizeKeychain"), systemImage: "key.fill")
-                  .font(.system(size: 12, weight: .medium))
-                  .lineLimit(1)
-              }
-              .buttonStyle(.plain).foregroundStyle(blue).fixedSize()
-            }
-            Spacer(minLength: 0)
-          }
-          .toggleStyle(.checkbox).font(.system(size: 13)).disabled(engine.active)
+          .frame(maxWidth: .infinity, alignment: .top)
         }
+        .scrollIndicators(.never)
+        .scrollBounceBehavior(.basedOnSize)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
       }
       VStack(spacing: 9) {
@@ -487,11 +560,11 @@ struct ClientView: View {
               .textSelection(.enabled)
             HStack(spacing: 12) {
               CopyMessageButton(engine.message)
-              if engine.status?.key == "profile.keychainAccess" && !engine.active
-                && !openVPN.selected
-              {
-                Button(L("client.authorizeKeychain"), action: authorizeKeychain)
-                  .buttonStyle(.plain).foregroundStyle(blue)
+              if engine.status?.key == "profile.keychainAccess" && !engine.active {
+                Button(L("client.authorizeKeychain")) {
+                  if openVPN.selected { authorizeOpenVPNKeychain() } else { authorizeKeychain() }
+                }
+                .buttonStyle(.plain).foregroundStyle(blue)
               }
               if engine.status?.key == "engine.error.device" && !engine.active {
                 Button(L("client.authorization")) { showSettings(.general) }
@@ -513,7 +586,7 @@ struct ClientView: View {
           .fixedSize(horizontal: false, vertical: true)
         }
       }
-    }.padding(.horizontal, 24).padding(.top, 16).padding(.bottom, 20)
+    }.padding(.horizontal, 24).padding(.top, 14).padding(.bottom, 18)
     .onChange(of: languages.language) { _, _ in
       if usesDefaultName {
         profile.name = L("profile.name")
@@ -524,6 +597,7 @@ struct ClientView: View {
       guard !ready else { return }
       ready = true
       select(store.profiles.first ?? VPNProfile(), force: true)
+      if openVPN.selected { loadOpenVPNVault() }
       showLoadError()
       authorization.refreshStatus()
     }
@@ -543,11 +617,22 @@ struct ClientView: View {
       updater.checkForUpdates()
     }
     .onChange(of: engine.online) { _, online in
-      if online && openVPN.selected { openVPN.password = "" }
+      if online && openVPN.selected {
+        if openVPN.requiresCredentials { _ = saveOpenVPN(silent: true) }
+        openVPN.password = ""
+        openVPNFromVault = false
+        openVPNEditedPassword = false
+      }
       if online && authorization.useDaemon { authorization.refreshStatus() }
     }
     .onChange(of: openVPN.selected) { _, selected in
-      if !selected && !engine.active { loadVault() }
+      guard !engine.active else { return }
+      if selected {
+        openVPNVaultLoaded = false
+        loadOpenVPNVault()
+      } else {
+        loadVault()
+      }
     }
     .onChange(of: engine.certificateReview?.id) { _, _ in
       guard let review = engine.certificateReview,
@@ -560,8 +645,15 @@ struct ClientView: View {
     .onChange(of: engine.running) { _, running in
       passwordVisible = false
       if running { showingLog = false }
-      guard !openVPN.selected, !running, !engine.awaitingReconnect, engine.certificateReview == nil
-      else { return }
+      guard !running, !engine.awaitingReconnect else { return }
+      if openVPN.selected {
+        if openVPN.savePassword && openVPN.password.isEmpty {
+          openVPNVaultLoaded = false
+          loadOpenVPNVault()
+        }
+        return
+      }
+      guard engine.certificateReview == nil else { return }
       if let preflight {
         finishPreflight(preflight)
         return
@@ -657,6 +749,11 @@ struct ClientView: View {
       let replacing = !openVPN.manual.caName.isEmpty
       try openVPN.manual.selectCA(url)
       if replacing { openVPN.password = "" }
+      openVPNVaultLoaded = false
+      openVPNFromVault = false
+      openVPNEditedPassword = false
+      openVPNKeychainNeedsAuthorization = false
+      loadOpenVPNVault()
       engine.clearCheck()
     } catch { engine.notice(AppMessage(error: error), error: true) }
   }
@@ -665,11 +762,16 @@ struct ClientView: View {
     guard !engine.active else { return }
     passwordVisible = false
     openVPN.selectProfile(id: id)
+    openVPNVaultLoaded = false
+    openVPNFromVault = false
+    openVPNEditedPassword = false
+    openVPNKeychainNeedsAuthorization = false
+    loadOpenVPNVault()
     engine.clearCheck()
   }
 
   @ViewBuilder private var openVPNForm: some View {
-    HStack(spacing: 12) {
+    HStack(spacing: 10) {
       Menu {
         Button {
           selectOpenVPNProfile(nil)
@@ -701,7 +803,13 @@ struct ClientView: View {
         }
       }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(
         horizontal: false, vertical: true)
-      Spacer()
+      Spacer(minLength: 8)
+      Button(L("client.save")) { _ = saveOpenVPN() }
+        .buttonStyle(.plain)
+        .font(.system(size: 12.5, weight: .medium))
+        .foregroundStyle(hasOpenVPNChanges ? blue : slate.opacity(0.55))
+        .lineLimit(1).fixedSize()
+        .disabled(!hasOpenVPNChanges)
       if !engine.log.entries.isEmpty {
         Button(L("client.log")) {
           passwordVisible = false
@@ -717,6 +825,11 @@ struct ClientView: View {
         Button {
           passwordVisible = false
           openVPN.forget()
+          openVPNVaultLoaded = false
+          openVPNFromVault = false
+          openVPNEditedPassword = false
+          openVPNKeychainNeedsAuthorization = false
+          loadOpenVPNVault()
           engine.clearCheck()
         } label: {
           Image(systemName: "trash")
@@ -762,8 +875,21 @@ struct ClientView: View {
       separator
       row("person", L("client.user")) {
         if openVPN.requiresCredentials {
-          TextField(L("client.userPlaceholder"), text: $openVPN.username)
-            .textContentType(.username).accessibilityLabel(L("client.user"))
+          TextField(
+            L("client.userPlaceholder"),
+            text: Binding(
+              get: { openVPN.username },
+              set: {
+                if !openVPN.username.utf8.elementsEqual($0.utf8) {
+                  openVPNFromVault = false
+                  openVPNKeychainNeedsAuthorization = false
+                  openVPNEditedPassword = false
+                }
+                openVPN.username = $0
+                engine.notice()
+              })
+          )
+          .textContentType(.username).accessibilityLabel(L("client.user"))
         } else {
           Text(L("settings.ovpnCertificate"))
           Spacer()
@@ -773,7 +899,16 @@ struct ClientView: View {
       row("key", L("client.password")) {
         if openVPN.requiresCredentials {
           PasswordInput(
-            text: $openVPN.password, visible: $passwordVisible,
+            text: Binding(
+              get: { openVPN.password },
+              set: {
+                openVPN.password = $0
+                openVPNFromVault = false
+                openVPNKeychainNeedsAuthorization = false
+                openVPNEditedPassword = true
+                engine.notice()
+              }),
+            visible: $passwordVisible,
             submit: { start(verify: false) })
         } else {
           Text(L("ovpn.noPassword")).foregroundStyle(slate)
@@ -786,17 +921,43 @@ struct ClientView: View {
     .onChange(of: openVPN.manual.gateway) { _, _ in
       passwordVisible = false
       openVPN.password = ""
+      openVPNFromVault = false
+      openVPNEditedPassword = false
+      openVPNKeychainNeedsAuthorization = false
       engine.clearCheck()
     }
     .onChange(of: openVPN.manual.tcp) { _, _ in
       passwordVisible = false
       openVPN.password = ""
+      openVPNFromVault = false
+      openVPNEditedPassword = false
+      openVPNKeychainNeedsAuthorization = false
       engine.clearCheck()
     }
-    HStack {
-      Toggle(L("settings.ovpnReconnect"), isOn: $openVPN.reconnect).toggleStyle(.checkbox)
+    HStack(spacing: 14) {
+      Toggle(L("client.saveUser"), isOn: $openVPN.saveUsername)
+        .onChange(of: openVPN.saveUsername) { _, value in
+          if !value { openVPN.savePassword = false }
+        }
+      Toggle(L("client.savePassword"), isOn: $openVPN.savePassword)
+        .help(L("client.keychain")).disabled(!openVPN.saveUsername)
+        .onChange(of: openVPN.savePassword) { _, value in
+          if !value { openVPNKeychainNeedsAuthorization = false }
+        }
       Spacer()
-    }.font(.system(size: 13))
+      if openVPNKeychainNeedsAuthorization && openVPN.password.isEmpty && !engine.active
+        && openVPN.requiresCredentials
+      {
+        Button(action: authorizeOpenVPNKeychain) {
+          Label(L("client.authorizeKeychain"), systemImage: "key.fill")
+            .font(.system(size: 12, weight: .medium))
+            .lineLimit(1)
+        }
+        .buttonStyle(.plain).foregroundStyle(blue).fixedSize()
+      }
+    }
+    .toggleStyle(.checkbox).font(.system(size: 13))
+    .disabled(engine.active || !openVPN.requiresCredentials)
   }
 
   private var headerActions: some View {
@@ -950,7 +1111,7 @@ struct ClientView: View {
         .frame(width: languages.language == "zh-Hans" ? 56 : 68, alignment: .leading)
         .foregroundStyle(slate)
       content().textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.primary)
-    }.font(.system(size: 13)).padding(.horizontal, 15).frame(height: 47)
+    }.font(.system(size: 13)).padding(.horizontal, 15).frame(height: 46)
   }
 }
 

@@ -267,7 +267,7 @@ struct ConnectionPanel: View {
       }
       .background(.white, in: RoundedRectangle(cornerRadius: 13))
       .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color(red: 0.85, green: 0.88, blue: 0.93)))
-    }.frame(minHeight: 240, maxHeight: .infinity)
+    }.frame(minHeight: 200, maxHeight: .infinity)
   }
 }
 

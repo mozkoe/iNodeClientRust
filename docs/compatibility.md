@@ -29,7 +29,7 @@ Targets **Apple Silicon Macs on macOS 14+**.
   - Required: `client`, `dev tun`, `remote`, `remote-cert-tls server`, inline `<ca>`.
   - Auth: inline `<cert>` + `<key>`, `auth-user-pass` (no file argument), or both.
   - Rejected: `rport`, `fragment`, `persist-remote-ip`, external file paths, scripts, plugins, management interfaces, symlinks, and multi-hardlink files.
-  - Only the file path and SHA-256 digest are persisted; passwords and private keys are never saved.
+  - Only the file path, SHA-256 digest, and optional username are persisted; when **Save password** is enabled, passwords are stored in macOS Keychain isolated by profile digest. Private keys are never saved.
 
 ## Interfaces, Routing & Authorization
 

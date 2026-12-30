@@ -148,7 +148,6 @@ struct SettingsView: View {
   @State private var h3cVerifications: [UUID: VPNProfile.ServerVerification] = [:]
   @State private var selectedOpenVPN: OpenVPNSelection
   @State private var openVPNNames: [OpenVPNSelection: String] = [:]
-  @State private var reconnect: Bool
   @State private var lastFailure: AppMessage?
   @State private var lastDates: AppMessage?
   @State private var error: AppMessage?
@@ -181,7 +180,6 @@ struct SettingsView: View {
       ? .manual
       : (openVPN.selectedProfileID.map(OpenVPNSelection.imported) ?? .manual)
     _selectedOpenVPN = State(initialValue: initialOVPN)
-    _reconnect = State(initialValue: openVPN.reconnect)
     _lastFailure = State(initialValue: lastFailure)
     _lastDates = State(initialValue: lastDates)
     self.initialFailure = lastFailure
@@ -331,7 +329,7 @@ struct SettingsView: View {
   }
 
   private var hasChanges: Bool {
-    !modifiedH3CIDs.isEmpty || !modifiedOpenVPNSelections.isEmpty || reconnect != openVPN.reconnect
+    !modifiedH3CIDs.isEmpty || !modifiedOpenVPNSelections.isEmpty
   }
 
   var body: some View {
@@ -562,8 +560,6 @@ struct SettingsView: View {
           try? openVPN.renameProfile(id: id, name: newName)
         }
       }
-
-      if reconnect != openVPN.reconnect { openVPN.reconnect = reconnect }
     }
     controller.close()
   }
@@ -612,6 +608,12 @@ struct SettingsView: View {
         GridRow {
           Text(L("settings.showDuration"))
           Toggle(L("settings.showDuration"), isOn: $showConnectionDuration)
+            .toggleStyle(.switch).controlSize(.small).labelsHidden()
+        }
+        Divider()
+        GridRow {
+          Text(L("settings.ovpnReconnect"))
+          Toggle(L("settings.ovpnReconnect"), isOn: $openVPN.reconnect)
             .toggleStyle(.switch).controlSize(.small).labelsHidden()
         }
       }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
@@ -794,11 +796,6 @@ struct SettingsView: View {
     Text(selectedItem == nil ? L("ovpn.manualHint") : L("settings.ovpnRead")).font(.callout)
       .foregroundStyle(.secondary)
       .fixedSize(horizontal: false, vertical: true)
-    GroupBox {
-      Toggle(isOn: $reconnect) {
-        Text(L("settings.ovpnReconnect")).frame(maxWidth: .infinity, alignment: .leading)
-      }.toggleStyle(.switch).controlSize(.small).padding(10)
-    }
     VStack(alignment: .leading, spacing: 5) {
       Label(L("settings.ovpnScope"), systemImage: "point.3.connected.trianglepath.dotted").font(
         .headline)

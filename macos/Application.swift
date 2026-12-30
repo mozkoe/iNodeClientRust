@@ -259,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine: engine, store: store, openVPN: openVPN, authorization: authorization,
         updater: updater))
     content.safeAreaRegions = []
-    let minSize = NSSize(width: 440, height: 576)
+    let minSize = NSSize(width: 440, height: 532)
     window = NSWindow(
       contentRect: NSRect(origin: .zero, size: minSize),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],

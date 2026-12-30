@@ -320,6 +320,56 @@
       precondition(
         reloadedMulti.profiles.count == 1 && reloadedMulti.selectedProfileID == secondID
           && reloadedMulti.name == "Backup OVPN")
+
+      // OpenVPN saved username & Keychain password isolation/cleanup tests.
+      final class MockVault: ProfileVault {
+        var entries: [UUID: (account: String, password: String)] = [:]
+        func read(id: UUID, account: String) throws -> String {
+          guard let item = entries[id], item.account == account else { return "" }
+          return item.password
+        }
+        func write(id: UUID, account: String, password: String) throws {
+          entries[id] = (account, password)
+        }
+        func delete(id: UUID) throws {
+          entries.removeValue(forKey: id)
+        }
+      }
+      let credSuite = "ovpn-cred-tests-" + UUID().uuidString
+      let credPrefs = UserDefaults(suiteName: credSuite)!
+      defer { credPrefs.removePersistentDomain(forName: credSuite) }
+      let mockVault = MockVault()
+      let withCreds = OpenVPN(defaults: credPrefs, vault: mockVault)
+      try withCreds.commitImport(withCreds.prepareImport(file))
+      let importedID = withCreds.selectedProfileID!
+      let ovpnSecret = "ovpn-secret-" + UUID().uuidString
+      withCreds.username = "alice"
+      withCreds.password = ovpnSecret
+      withCreds.saveUsername = true
+      withCreds.savePassword = true
+      try withCreds.saveCredentials()
+      precondition(!withCreds.hasUnsavedCredentialChanges)
+      // Password never enters UserDefaults.
+      let rawStored = credPrefs.data(forKey: "OpenVPNProfiles.v1")!
+      precondition(rawStored.range(of: Data(ovpnSecret.utf8)) == nil)
+      let reloadedCreds = OpenVPN(defaults: credPrefs, vault: mockVault)
+      precondition(
+        reloadedCreds.username == "alice" && reloadedCreds.saveUsername
+          && reloadedCreds.savePassword)
+      let loadedSecret = try reloadedCreds.loadSavedPassword()
+      precondition(loadedSecret == ovpnSecret)
+      // Modifying the .ovpn file invalidates and deletes the stored Keychain entry.
+      try Data((original + "# changed\n").utf8).write(to: file)
+      try reloadedCreds.commitImport(reloadedCreds.prepareImport(file))
+      precondition(!reloadedCreds.savePassword && mockVault.entries[importedID] == nil)
+      // Re-saving and forgetting removes Keychain entry cleanly.
+      reloadedCreds.username = "bob"
+      reloadedCreds.password = ovpnSecret
+      reloadedCreds.savePassword = true
+      try reloadedCreds.saveCredentials()
+      precondition(mockVault.entries[importedID] != nil)
+      reloadedCreds.forget(id: importedID)
+      precondition(mockVault.entries[importedID] == nil)
     }
   }
 #endif
