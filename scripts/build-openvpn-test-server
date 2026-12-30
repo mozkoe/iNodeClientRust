@@ -1,0 +1,49 @@
+#!/bin/sh
+# Build only the stand-alone loopback test server. Nothing is installed or bundled.
+set -eu
+cd "$(dirname "$0")/.."
+out="$PWD/target/ovpn2-research"
+mkdir -p "$out/downloads"
+stage=$(mktemp -d "$out/.build.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cd "$stage"
+export GIT_CEILING_DIRECTORIES="$stage" MACOSX_DEPLOYMENT_TARGET=14.0
+
+fetch() {
+    archive="$out/downloads/${1##*/}"
+    if [ ! -f "$archive" ] || [ "$(shasum -a 256 "$archive" | cut -c1-64)" != "$2" ]; then
+        curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 \
+            --max-time 180 "$1" -o download
+        if [ "$(shasum -a 256 download | cut -c1-64)" != "$2" ]; then
+            echo "Checksum mismatch for ${1##*/}" >&2
+            exit 1
+        fi
+        mv download "$archive"
+    fi
+    tar -xzf "$archive"
+}
+
+fetch https://swupdate.openvpn.net/community/releases/openvpn-2.7.10.tar.gz \
+    0584613ade97a5ab67bf3e7b99feaaf6a70d50f8a2600a66cc32ed2458d64d63
+fetch https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz \
+    cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+
+ssl="$stage/openssl-4.1.1"
+(
+    cd "$ssl"
+    ./Configure darwin64-arm64-cc no-shared no-dso no-module no-tests no-legacy no-docs \
+        no-autoload-config -mmacosx-version-min=14.0 --prefix=/var/empty/ovpn2 --openssldir=/var/empty/ovpn2/ssl
+    make -j6 build_libs
+    cd "$stage/openvpn-2.7.10"
+    export CFLAGS="-O2 -arch arm64" OPENSSL_CFLAGS="-I$ssl/include" OPENSSL_LIBS="$ssl/libssl.a $ssl/libcrypto.a"
+    ./configure --disable-lz4 --disable-lzo --disable-pkcs11 --disable-plugins --disable-plugin-auth-pam \
+        --disable-plugin-down-root --disable-dco --disable-unit-tests --disable-debug --disable-async-push
+    make config-version.h
+    make -j6 -C src
+) > "$out/server-build.log" 2>&1 || { tail -n 12 "$out/server-build.log" >&2; exit 1; }
+
+cp openvpn-2.7.10/src/openvpn/openvpn openvpn
+strip -x openvpn
+codesign -s - --force --timestamp=none openvpn
+./openvpn --version | head -n 2
+mv openvpn "$out/openvpn"

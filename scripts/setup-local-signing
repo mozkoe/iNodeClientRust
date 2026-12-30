@@ -1,0 +1,154 @@
+#!/bin/sh
+# Create or remove a local self-signed Code Signing certificate so macOS Keychain
+# keeps "Always Allow" across local rebuilds and upgrades of iNodeClientRust.app.
+set -eu
+umask 077
+
+IDENTITY="iNodeClientRust Local Signing"
+LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+SYSTEM_KEYCHAIN="/Library/Keychains/System.keychain"
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [--status | --remove]
+
+  (no args)   Create and trust "$IDENTITY" once so rebuilds keep Keychain access
+  --status    Check whether "$IDENTITY" is installed and valid for code signing
+  --remove    Delete "$IDENTITY" from login and System keychains
+EOF
+}
+
+has_identity() {
+    security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$IDENTITY\""
+}
+
+cert_hashes() {
+    security find-certificate -a -Z -c "$IDENTITY" "$1" 2>/dev/null \
+        | awk '/^SHA-1 hash:/ { print $3 }'
+}
+
+if [ "$#" -gt 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+case "${1:-}" in
+    --help|-h)
+        usage
+        exit 0
+        ;;
+    --status)
+        if has_identity; then
+            echo "Installed: $IDENTITY"
+            security find-identity -v -p codesigning | grep -F "\"$IDENTITY\""
+            exit 0
+        else
+            echo "Not installed: $IDENTITY"
+            exit 1
+        fi
+        ;;
+    --remove)
+        echo "Removing \"$IDENTITY\" from login and System keychains..."
+        for hash in $(cert_hashes "$LOGIN_KEYCHAIN"); do
+            security delete-identity -Z "$hash" -t "$LOGIN_KEYCHAIN" 2>/dev/null \
+                || security delete-certificate -Z "$hash" -t "$LOGIN_KEYCHAIN"
+        done
+        sys_hashes=$(cert_hashes "$SYSTEM_KEYCHAIN")
+        if [ -n "$sys_hashes" ]; then
+            for hash in $sys_hashes; do
+                sudo security delete-certificate -Z "$hash" -t "$SYSTEM_KEYCHAIN"
+            done
+        fi
+        if [ -n "$(cert_hashes "$LOGIN_KEYCHAIN")" ] || [ -n "$(cert_hashes "$SYSTEM_KEYCHAIN")" ]; then
+            echo "Could not remove all copies of \"$IDENTITY\"." >&2
+            exit 1
+        fi
+        echo "Removed \"$IDENTITY\"."
+        exit 0
+        ;;
+    "")
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
+
+if has_identity; then
+    echo "\"$IDENTITY\" is already installed and valid for code signing."
+    exit 0
+fi
+
+# Clean up any leftover untrusted copy from an interrupted previous attempt
+# so codesign never encounters ambiguous matching identities.
+if [ -n "$(cert_hashes "$LOGIN_KEYCHAIN")" ]; then
+    echo "Cleaning up leftover untrusted \"$IDENTITY\" in login keychain..."
+    for hash in $(cert_hashes "$LOGIN_KEYCHAIN"); do
+        security delete-identity -Z "$hash" -t "$LOGIN_KEYCHAIN" 2>/dev/null \
+            || security delete-certificate -Z "$hash" -t "$LOGIN_KEYCHAIN" 2>/dev/null || true
+    done
+fi
+
+tmp=$(mktemp -d /private/tmp/inode-signing.XXXXXXXX)
+imported_sha1=""
+trusted=0
+cleanup() {
+    if [ -n "$imported_sha1" ] && [ "$trusted" -eq 0 ]; then
+        security delete-identity -Z "$imported_sha1" -t "$LOGIN_KEYCHAIN" 2>/dev/null || true
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT INT TERM HUP
+chmod 700 "$tmp"
+
+cat > "$tmp/openssl.cnf" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = v3_codesign
+prompt = no
+
+[dn]
+CN = $IDENTITY
+
+[v3_codesign]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+subjectKeyIdentifier = hash
+EOF
+
+/usr/bin/openssl rand -hex 24 > "$tmp/pass"
+chmod 600 "$tmp/pass"
+/usr/bin/openssl req -new -x509 -nodes -newkey rsa:2048 -sha256 -days 3650 \
+    -config "$tmp/openssl.cnf" \
+    -keyout "$tmp/key.pem" \
+    -out "$tmp/cert.pem" 2>/dev/null
+/usr/bin/openssl x509 -in "$tmp/cert.pem" -outform der -out "$tmp/cert.cer"
+cert_sha1=$(/usr/bin/openssl x509 -inform der -in "$tmp/cert.cer" -noout -fingerprint -sha1 \
+    | awk -F= '{ gsub(/:/, "", $2); print toupper($2) }')
+[ "${#cert_sha1}" -eq 40 ] || { echo "Failed to compute certificate fingerprint." >&2; exit 1; }
+/usr/bin/openssl pkcs12 -export \
+    -inkey "$tmp/key.pem" \
+    -in "$tmp/cert.pem" \
+    -name "$IDENTITY" \
+    -passout "file:$tmp/pass" \
+    -out "$tmp/identity.p12"
+
+echo "Importing signing identity into login keychain..."
+security import "$tmp/identity.p12" \
+    -k "$LOGIN_KEYCHAIN" \
+    -P "$(cat "$tmp/pass")" \
+    -T /usr/bin/codesign \
+    -T /usr/bin/security >/dev/null
+imported_sha1="$cert_sha1"
+
+echo "Trusting public certificate for code signing in System keychain (administrator password required once)..."
+sudo security add-trusted-cert -d -r trustRoot -p codeSign -k "$SYSTEM_KEYCHAIN" "$tmp/cert.cer"
+trusted=1
+
+if has_identity; then
+    echo "Ready: ./scripts/build-macos will now sign with \"$IDENTITY\" automatically."
+else
+    echo "Certificate imported, but could not verify codesigning identity." >&2
+    exit 1
+fi

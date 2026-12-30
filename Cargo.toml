@@ -1,0 +1,48 @@
+[package]
+name = "inode-client-rust"
+version = "0.2.10"
+license = "BSD-2-Clause"
+edition = "2024"
+description = "Native Apple Silicon client for H3C SSL VPN over TLS"
+publish = false
+
+[features]
+openvpn3 = []
+
+[[example]]
+name = "ovpn-loopback"
+required-features = ["openvpn3"]
+
+[[bin]]
+name = "inode-rs"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+tun = { version = "0.8", default-features = false }
+socket2 = { version = "0.6", features = ["all"] }
+nix = { version = "0.32", features = ["socket", "uio", "fs", "user"] }
+security-framework = "3"
+core-foundation = "0.10"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
+zeroize = "1"
+httparse = "1"
+roxmltree = "0.21"
+sha2 = "0.10"
+x509-parser = "0.18"
+ctrlc = { version = "3", features = ["termination"] }
+
+[dev-dependencies]
+rcgen = "0.14"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

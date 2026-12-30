@@ -1,0 +1,238 @@
+#!/usr/bin/python3
+"""Exercise the app and OpenVPN 3 runner against an isolated OpenVPN 2.7 server."""
+
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+SCRIPT = Path(__file__).resolve()
+DEFAULT_SERVER = SCRIPT.parents[1] / "target/ovpn2-research/openvpn"
+
+
+class Failure(Exception):
+    pass
+
+
+def virtual_tun():
+    # --dev-node unix: executes this script with a datagram socket carrying
+    # raw IP packets. Neither side opens a system tunnel device.
+    env = os.environ
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    with socket.socket(fileno=int(env["TUNTAP_SOCKET_FD"])) as tun:
+        if (tun.family != socket.AF_UNIX or tun.type != socket.SOCK_DGRAM
+                or env.get("TUNTAP_DEV_TYPE") != "tun" or env.get("ifconfig_local") != "10.77.8.1"):
+            raise Failure("Invalid virtual interface.")
+        # IPv4 protocol 253, 10.77.8.2 <-> 198.51.100.7, hello / world.
+        request = bytes.fromhex("450000190000000040fd3d5f0a4d0802c633640768656c6c6f")
+        reply = bytes.fromhex("450000190000000040fd3d5fc63364070a4d0802776f726c64")
+        tun.settimeout(25)
+        Path("tun.ready").touch()
+        while True:
+            if tun.recv(2048) == request:
+                tun.send(reply)
+                Path("packet.ok").touch()
+
+
+def certificates(root, options):
+    def openssl(args):
+        result = subprocess.run(["/usr/bin/openssl", *args.split()], timeout=5,
+                                stdout=subprocess.DEVNULL, **options)
+        if result.returncode:
+            raise Failure("Could not create the temporary test certificates.")
+
+    (root / "openssl.cnf").write_text(
+        "[req]\ndistinguished_name=dn\n[dn]\n[ca]\nbasicConstraints=critical,CA:TRUE\n"
+        "keyUsage=critical,keyCertSign,cRLSign\n")
+    # Both server certificates use the same issuer and EKU. Only the second
+    # server fails the client's explicit name check.
+    names = {"ca": "loop-ca", "client": "loop-client",
+             "server": "vpn.example", "wrong": "wrong.example"}
+    for serial, (role, name) in enumerate(names.items(), 1):
+        openssl("genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 "
+                f"-pkeyopt ec_param_enc:named_curve -out {role}.key")
+        request = f"req -new -sha256 -subj /CN={name} -key {role}.key"
+        if role == "ca":
+            openssl(f"{request} -x509 -days 2 -extensions ca -out ca.crt")
+            continue
+        usage = "clientAuth" if role == "client" else "serverAuth"
+        (root / "leaf.ext").write_text(
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+            f"extendedKeyUsage={usage}\n")
+        openssl(f"{request} -out {role}.csr")
+        openssl(f"x509 -req -sha256 -days 1 -CA ca.crt -CAkey ca.key -in {role}.csr "
+                f"-set_serial {serial} -extfile leaf.ext -out {role}.crt")
+
+
+def verify_login(path):
+    # OpenVPN creates and removes the via-file input in our private test directory.
+    if (os.environ.get("script_type") != "user-pass-verify"
+            or os.environ.get("untrusted_ip") != "127.0.0.1"
+            or path.resolve().parent != Path.cwd()):
+        raise Failure("Unexpected login verifier context.")
+    received = hashlib.sha256(path.read_bytes()).digest()
+    accepted = secrets.compare_digest(received, Path("login.digest").read_bytes())
+    Path("login.result").write_text("accepted" if accepted else "rejected")
+    sys.exit(0 if accepted else 1)
+
+
+def profile(root, port, client_cert, login):
+    data = (f"client\ndev tun\nproto tcp-client\nremote 127.0.0.1 {port}\nnobind\n"
+            "remote-cert-tls server\nverify-x509-name vpn.example name\ntls-version-min 1.2\n"
+            "tun-mtu 1400\ndata-ciphers AES-256-GCM:AES-128-GCM\n")
+    material = [("ca", "ca.crt")]
+    if login:
+        data += "auth-user-pass\n"
+    if client_cert:
+        material.extend([("cert", "client.crt"), ("key", "client.key")])
+    for tag, name in material:
+        data += f"<{tag}>\n{(root / name).read_text()}</{tag}>\n"
+    return data
+
+
+def exercise(root, options, server, checker, runner, case):
+    wrong_server = case in ("wrong-server", "wrong-server-password")
+    identity = "wrong" if wrong_server else "server"
+    login = case in ("password", "wrong-password", "wrong-server-password", "both")
+    client_cert = not login or case == "both"
+    path = root / "client.ovpn"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        contents = profile(root, port, client_cert, login)
+        path.write_text(contents)
+        result = subprocess.run([checker, "--check-ovpn", path], timeout=10,
+                                stdout=subprocess.PIPE, **options)
+        if result.returncode or result.stdout.strip() != b"OVPN_OK" or path.read_text() != contents:
+            raise Failure("The app did not accept the self-contained OpenVPN profile.")
+
+    args = (f"--proto tcp4-server --local 127.0.0.1 --port {port} --dev tun --tun-mtu 1400 "
+            "--ifconfig-noexec --route-noexec --script-security 2 --verb 3 --dh none "
+            "--server 10.77.8.0 255.255.255.0 --topology subnet --tls-version-min 1.2 "
+            "--data-ciphers AES-128-GCM:AES-256-GCM --ca ca.crt "
+            f"--cert {identity}.crt --key {identity}.key").split()
+    args.extend(["--dev-node", f"unix:{SCRIPT}", "--push", "route 198.51.100.0 255.255.255.0"])
+    if client_cert:
+        args.extend(["--verify-client-cert", "require", "--remote-cert-tls", "client",
+                     "--verify-x509-name", "loop-client", "name"])
+    else:
+        args.extend(["--verify-client-cert", "none", "--username-as-common-name"])
+    client_options = options.copy()
+    login_result = root / "login.result"
+    login_result.unlink(missing_ok=True)
+    if login:
+        # Send each single-use password only through the runner's stdin.
+        username = "loop-" + secrets.token_hex(8)
+        password = secrets.token_hex(24)
+        expected = f"{username}\n{password}\n".encode()
+        (root / "login.digest").write_bytes(hashlib.sha256(expected).digest())
+        args.extend(["--tmp-dir", str(root), "--auth-user-pass-verify",
+                     f'"{SCRIPT}" --verify-login', "via-file"])
+        supplied = secrets.token_hex(24) if case == "wrong-password" else password
+        client_options.pop("stdin")
+        client_options["input"] = f"{username}\n{supplied}\n".encode()
+    ready, packet = root / "tun.ready", root / "packet.ok"
+    ready.unlink(missing_ok=True)
+    packet.unlink(missing_ok=True)
+    log = root / f"{case}.log"
+
+    with log.open("w") as output:
+        child = subprocess.Popen([server, *args], stdout=output, start_new_session=True, **options)
+        try:
+            deadline = time.monotonic() + 5
+            while not (ready.exists() and "Initialization Sequence Completed" in log.read_text()):
+                if child.poll() is not None or time.monotonic() >= deadline:
+                    raise Failure("OpenVPN did not start the virtual loopback server.")
+                time.sleep(0.05)
+
+            client = subprocess.run([runner, path], timeout=15, stdout=subprocess.PIPE,
+                                    **client_options)
+            events = client.stdout.splitlines()
+            online = b"ONLINE" in events
+            trace = log.read_text(errors="replace")
+            if child.poll() is not None or "TLS: Initial packet from [AF_INET]127.0.0.1:" not in trace:
+                raise Failure("The runner did not start TLS with the loopback server.")
+            if login and (supplied in trace or supplied.encode() in client.stdout
+                          or path.read_text() != contents):
+                raise Failure("The login test exposed credentials or changed the profile.")
+            if wrong_server:
+                rejected = b"TRUST" in events or "TLS handshake failed" in trace
+                if (client.returncode <= 0 or not rejected or online or packet.exists()
+                        or login_result.exists() or "Control Channel: TLSv1." in trace
+                        or "PUSH_REPLY" in trace):
+                    raise Failure("Wrong server identity did not fail safely.")
+                return
+            if login:
+                expected_result = "rejected" if case == "wrong-password" else "accepted"
+                if not login_result.exists() or login_result.read_text() != expected_result:
+                    raise Failure(f"Server login verification failed for {case}.")
+            if case == "wrong-password":
+                if (client.returncode <= 0 or b"AUTH" not in events or online or packet.exists()
+                        or b"CONFIGURING" in events or "PUSH_REPLY" in trace):
+                    raise Failure("Invalid credentials did not fail before tunnel setup.")
+            elif (client.returncode or not online or not packet.exists()
+                  or "Control Channel: TLSv1." not in trace or "PUSH_REPLY" not in trace):
+                raise Failure(f"The runner did not complete TLS and IPv4 exchange for {case}.")
+            elif client_cert and ("VERIFY X509NAME OK: CN=loop-client" not in trace
+                                  or "VERIFY EKU OK" not in trace):
+                raise Failure("The server did not verify the client certificate.")
+        finally:
+            child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+
+
+def main():
+    if os.geteuid() == 0:
+        raise Failure("Run as a regular user.")
+    if len(sys.argv) == 1 and "TUNTAP_SOCKET_FD" in os.environ:
+        return virtual_tun()
+    if len(sys.argv) == 3 and sys.argv[1] == "--verify-login":
+        return verify_login(Path(sys.argv[2]))
+    if len(sys.argv) != 3:
+        raise Failure("Usage: scripts/test-openvpn-loopback app-executable test-runner")
+    checker, runner = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+    server = Path(os.environ.get("OPENVPN_TEST_SERVER", DEFAULT_SERVER)).resolve()
+    if not os.access(server, os.X_OK):
+        raise Failure("Build the test server with scripts/build-openvpn-test-server.")
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="inode-openvpn-", dir="/private/tmp") as directory:
+        root = Path(directory)
+        options = dict(cwd=root, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env={"HOME": directory, "TMPDIR": directory, "PATH": "/usr/bin:/bin",
+                            "LC_ALL": "C", "OPENSSL_CONF": str(root / "openssl.cnf")})
+        version = subprocess.run([server, "--version"], timeout=5, stdout=subprocess.PIPE, **options)
+        if version.returncode or not version.stdout.startswith(b"OpenVPN 2.7."):
+            raise Failure("This test requires an OpenVPN 2.7 server supporting --dev-node unix:.")
+        certificates(root, options)
+        for case in ("certificate", "wrong-server", "password", "wrong-password",
+                     "wrong-server-password", "both"):
+            exercise(root, options, server, checker, runner, case)
+    print("OpenVPN loopback passed import, certificate, password and combined authentication, "
+          "bidirectional IPv4, wrong-server and wrong-password rejection.")
+
+
+def interrupt(*_):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        main()
+    except Failure as error:
+        sys.exit(str(error))
+    except subprocess.TimeoutExpired:
+        sys.exit("OpenVPN loopback timed out.")
+    except (KeyboardInterrupt, OSError, subprocess.SubprocessError):
+        sys.exit("OpenVPN loopback interrupted or unavailable.")

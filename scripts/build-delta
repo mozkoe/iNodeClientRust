@@ -1,0 +1,149 @@
+#!/bin/sh
+# Build a verified incremental delta package (.delta.zip) between two signed .app bundles.
+# Usage: ./scripts/build-delta <old.app> <new.app> [output-dir]
+set -eu
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    echo "Usage: $0 <old.app> <new.app> [output-dir]" >&2
+    exit 2
+fi
+old_app=$1
+new_app=$2
+out_dir=${3:-target}
+mkdir -p "$out_dir"
+
+python3 - "$old_app" "$new_app" "$out_dir" <<'PY'
+import hashlib
+import json
+import os
+import plistlib
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+old_app = Path(sys.argv[1]).resolve()
+new_app = Path(sys.argv[2]).resolve()
+out_dir = Path(sys.argv[3]).resolve()
+
+def read_version(app: Path) -> str:
+    with (app / "Contents" / "Info.plist").open("rb") as f:
+        plist = plistlib.load(f)
+    version = plist.get("CFBundleShortVersionString", "")
+    if not isinstance(version, str) or not version:
+        raise SystemExit(f"Missing CFBundleShortVersionString in {app}")
+    return version
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(262144), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def walk_files(root: Path) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for dirpath, _, filenames in os.walk(root):
+        for name in filenames:
+            full = Path(dirpath) / name
+            if full.is_symlink():
+                raise SystemExit(f"Unsupported symlink in app bundle: {full}")
+            rel = full.relative_to(root).as_posix()
+            found[rel] = full
+    return dict(sorted(found.items()))
+
+from_ver = read_version(old_app)
+to_ver = read_version(new_app)
+if from_ver == to_ver:
+    print(f"Note: building delta between same version {from_ver} -> {to_ver}")
+
+old_files = walk_files(old_app)
+new_files = walk_files(new_app)
+bsdiff_bin = shutil.which("bsdiff")
+
+with tempfile.TemporaryDirectory(prefix="inode-delta-") as tmp:
+    stage = Path(tmp)
+    payload_root = stage / "payload"
+    payload_root.mkdir()
+
+    base_hashes: dict[str, str] = {}
+    entries = []
+    copied_bytes = 0
+    replaced_bytes = 0
+
+    for rel, new_path in new_files.items():
+        new_hash = sha256_file(new_path)
+        perms = stat.S_IMODE(new_path.stat().st_mode)
+        old_path = old_files.get(rel)
+        if old_path is not None:
+            old_hash = sha256_file(old_path)
+            if old_hash == new_hash:
+                base_hashes[rel] = old_hash
+                entries.append({
+                    "path": rel,
+                    "mode": "copy",
+                    "sha256": new_hash,
+                    "permissions": perms,
+                })
+                copied_bytes += new_path.stat().st_size
+                continue
+            if bsdiff_bin and new_path.stat().st_size >= 65536:
+                patch_dest = payload_root / (rel + ".bspatch")
+                patch_dest.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    [bsdiff_bin, str(old_path), str(new_path), str(patch_dest)],
+                    check=True,
+                )
+                if patch_dest.stat().st_size < new_path.stat().st_size * 0.75:
+                    base_hashes[rel] = old_hash
+                    entries.append({
+                        "path": rel,
+                        "mode": "bspatch",
+                        "sha256": new_hash,
+                        "permissions": perms,
+                    })
+                    replaced_bytes += patch_dest.stat().st_size
+                    continue
+                patch_dest.unlink()
+
+        dest = payload_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(new_path, dest)
+        entries.append({
+            "path": rel,
+            "mode": "replace",
+            "sha256": new_hash,
+            "permissions": perms,
+        })
+        replaced_bytes += new_path.stat().st_size
+
+    removed = sorted(set(old_files.keys()) - set(new_files.keys()))
+    manifest = {
+        "version": 1,
+        "fromVersion": from_ver,
+        "toVersion": to_ver,
+        "arch": "arm64",
+        "baseFiles": dict(sorted(base_hashes.items())),
+        "files": entries,
+        "removed": removed,
+    }
+    (stage / "delta-manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    out_name = f"iNodeClientRust-{from_ver}-to-{to_ver}-arm64.delta.zip"
+    out_zip = out_dir / out_name
+    if out_zip.exists():
+        out_zip.unlink()
+    subprocess.run(
+        ["/usr/bin/ditto", "-c", "-k", "--norsrc", "--noextattr", str(stage), str(out_zip)],
+        check=True,
+    )
+    digest = sha256_file(out_zip)
+    print(
+        f"Generated {out_zip} ({out_zip.stat().st_size} bytes, "
+        f"reused {copied_bytes} bytes from base, payload {replaced_bytes} bytes)"
+    )
+    print(f"SHA-256: {digest}")
+PY

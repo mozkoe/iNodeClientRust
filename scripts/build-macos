@@ -1,0 +1,117 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export MACOSX_DEPLOYMENT_TARGET=14.0
+target=aarch64-apple-darwin
+case "$#" in
+  0) test_only=false ;;
+  1) [ "$1" = --test-only ] || exit 2; test_only=true ;;
+  *) exit 2 ;;
+esac
+./scripts/check-locales
+mkdir -p target
+stage=$(mktemp -d target/build-macos.XXXXXXXX)
+trap 'rm -rf "$stage"' EXIT
+app="$stage/iNodeClientRust.app"
+contents="$app/Contents"
+version=$(awk -F '"' '/^version =/ { print $2; exit }' Cargo.toml)
+./scripts/build-openvpn3
+./scripts/cargo fetch --locked --target "$target"
+# Keep local source/cache paths out of panic locations in the distributed engine.
+if [ -z "${CARGO_ENCODED_RUSTFLAGS:-}${RUSTFLAGS:-}" ]; then
+    sep=$(printf '\037')
+    export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build/home${sep}--remap-path-prefix=$PWD=/build/project"
+fi
+./scripts/cargo build --locked --release --features openvpn3 --target "$target"
+mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Resources"
+swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 -parse-as-library -warnings-as-errors \
+  macos/Application.swift macos/ClientView.swift macos/SettingsView.swift macos/AboutView.swift \
+  macos/AppUpdater.swift macos/Localization.swift macos/Engine.swift macos/TunnelAuthorization.swift \
+  macos/CertificateReview.swift macos/ConnectionLog.swift \
+  macos/CopyMessageButton.swift macos/PasswordInput.swift macos/Profiles.swift macos/LocalConfig.swift \
+  macos/OpenVPN.swift macos/ManualOpenVPN.swift macos/OVPNProfile.swift -o "$contents/MacOS/iNodeClientRust"
+cp "target/$target/release/inode-rs" "$contents/Helpers/inode-rs"
+swift scripts/icon.swift "$stage/VPN.iconset"
+iconutil -c icns "$stage/VPN.iconset" -o "$contents/Resources/VPN.icns"
+cp -X LICENSE "$contents/Resources/LICENSE"
+cp -X target/ovpn3-build/CREDITS.txt "$contents/Resources/OpenVPN-CREDITS.txt"
+cp -X target/ovpn3-build/LICENSE.txt "$contents/Resources/OpenVPN-LICENSE.txt"
+mkdir -p "$contents/Resources/Locales"
+cp -X macos/Locales/*.json "$contents/Resources/Locales/"
+./scripts/third-party-notices > "$contents/Resources/THIRD-PARTY-NOTICES.txt"
+LOCAL_SIGNING_IDENTITY="iNodeClientRust Local Signing"
+if [ -n "${INODE_CODESIGN_IDENTITY:-}" ]; then
+    sign_identity="$INODE_CODESIGN_IDENTITY"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$LOCAL_SIGNING_IDENTITY\""; then
+    sign_identity="$LOCAL_SIGNING_IDENTITY"
+else
+    sign_identity="-"
+fi
+
+sign_item() {
+    if [ "$sign_identity" = "$LOCAL_SIGNING_IDENTITY" ] || [ "${INODE_CODESIGN_TIMESTAMP:-}" = "none" ]; then
+        codesign --force --sign "$sign_identity" --options runtime --timestamp=none "$@"
+    else
+        codesign --force --sign "$sign_identity" --options runtime "$@"
+    fi
+}
+
+sign_item --identifier io.github.mozkoe.inode.engine "$contents/Helpers/inode-rs"
+hash=$(codesign -dvvv "$contents/Helpers/inode-rs" 2>&1 | awk -F= '/^CDHash=/ {print $2; exit}')
+[ "${#hash}" -eq 40 ] || exit 1
+build_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+cat > "$contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>VPNEngineCDHash</key><string>$hash</string>
+<key>VPNBuildDate</key><string>$build_date</string>
+<key>VPNRepositoryURL</key><string>https://github.com/mozkoe/iNodeClientRust</string>
+<key>CFBundleExecutable</key><string>iNodeClientRust</string>
+<key>CFBundleName</key><string>iNodeClientRust</string>
+<key>CFBundleIdentifier</key><string>io.github.mozkoe.iNodeClientRust</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleVersion</key><string>21000</string>
+<key>CFBundleIconFile</key><string>VPN</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHumanReadableCopyright</key><string>Copyright © 2026 mozkoe. BSD 2-Clause License.</string>
+</dict></plist>
+PLIST
+plutil -lint "$contents/Info.plist"
+sign_item "$app"
+codesign --verify --deep --strict "$app"
+if [ "$sign_identity" = "-" ]; then
+    echo "Signed with ad-hoc identity (run ./scripts/setup-local-signing once to keep Keychain access across rebuilds)."
+elif [ "$sign_identity" = "$LOCAL_SIGNING_IDENTITY" ]; then
+    echo "Signed with local identity: $sign_identity (for builds shared with other Macs, set INODE_CODESIGN_IDENTITY=- or a Developer ID)."
+else
+    echo "Signed with identity: $sign_identity"
+fi
+file "$contents/MacOS/iNodeClientRust" "$contents/Helpers/inode-rs"
+
+if "$test_only"; then
+    out=$(mktemp -d target/development.XXXXXXXX)
+    mv "$app" "$out/"
+    echo "$out/iNodeClientRust.app"
+    exit 0
+fi
+
+archive="iNodeClientRust-$version-arm64.zip"
+dmg="iNodeClientRust-$version-arm64.dmg"
+ditto -c -k --norsrc --noextattr --keepParent "$app" "$stage/$archive"
+unzip -tq "$stage/$archive"
+./scripts/build-dmg "$app" "$stage/$dmg" "iNodeClientRust $version"
+if [ -e target/iNodeClientRust.app ]; then
+    mv target/iNodeClientRust.app "$stage/previous.app"
+fi
+mv "$app" target/
+mv "$stage/$archive" target/
+mv "$stage/$dmg" target/
+if [ -n "${INODE_DELTA_FROM:-}" ] && [ -d "$INODE_DELTA_FROM" ]; then
+    ./scripts/build-delta "$INODE_DELTA_FROM" target/iNodeClientRust.app target
+fi
+echo "Generated target/iNodeClientRust.app, target/$archive, and target/$dmg"

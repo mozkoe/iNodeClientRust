@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+app=${1:-"$PWD/target/iNodeClientRust.app"}
+./scripts/check-locales
+codesign --verify --deep --strict "$app"
+resources="$app/Contents/Resources"
+for notice in LICENSE THIRD-PARTY-NOTICES.txt OpenVPN-CREDITS.txt OpenVPN-LICENSE.txt; do
+  test -s "$resources/$notice" || { echo "Missing license resource $notice" >&2; exit 1; }
+done
+for component in openvpn3 openssl asio lz4; do
+  grep -q "^--- $component/" "$resources/OpenVPN-LICENSE.txt"
+done
+export INODE_TEST_ENGINE="$app/Contents/Helpers/inode-rs"
+export INODE_TEST_APP="$app/Contents/MacOS/iNodeClientRust"
+"$INODE_TEST_ENGINE" self-test
+mkdir -p target
+swiftc -swift-version 5 -target arm64-apple-macosx14.0 -warnings-as-errors -D PROFILE_TEST \
+  -parse-as-library macos/Localization.swift macos/Engine.swift macos/TunnelAuthorization.swift \
+  macos/CertificateReview.swift macos/ConnectionLog.swift \
+  macos/CopyMessageButton.swift macos/Profiles.swift macos/ProfilesTests.swift \
+  macos/LocalConfig.swift macos/LocalConfigTests.swift macos/ClientTests.swift \
+  macos/OVPNProfile.swift macos/OVPNProfileTests.swift macos/ManualOpenVPNTests.swift macos/OpenVPN.swift macos/ManualOpenVPN.swift macos/AppUpdater.swift macos/AboutView.swift \
+  -o target/profile-tests
+target/profile-tests
+swiftc -swift-version 5 -target arm64-apple-macosx14.0 -warnings-as-errors -D PASSWORD_INPUT_TEST \
+  -parse-as-library macos/Localization.swift macos/PasswordInput.swift macos/PasswordInputTests.swift -o target/password-tests
+target/password-tests
+./scripts/build-openvpn3
+./scripts/cargo test --locked --features openvpn3 --target aarch64-apple-darwin -- --include-ignored
