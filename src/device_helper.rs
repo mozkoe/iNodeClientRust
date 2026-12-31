@@ -774,6 +774,98 @@ fn write_gateway(stream: &mut UnixStream, gateway: IpAddr, stop: &AtomicBool) ->
     write_all_cancellable(stream, &addr.octets(), stop)
 }
 
+enum PeerCheck {
+    Verified,
+    LaunchdHandoff,
+    Rejected(io::Error),
+}
+
+fn check_daemon_peer(
+    stream: &UnixStream,
+    expected_uid: u32,
+    server_requirement: Option<&SecRequirement>,
+) -> PeerCheck {
+    let result = if let Some(requirement) = server_requirement {
+        verify_peer(stream, expected_uid, None, requirement)
+    } else {
+        match getsockopt(stream, sockopt::LocalPeerCred) {
+            Ok(cred) if cred.uid() == expected_uid => Ok(()),
+            Ok(_) => Err(denied()),
+            Err(e) => Err(e.into()),
+        }
+    };
+    match result {
+        Ok(()) => PeerCheck::Verified,
+        Err(err) => {
+            // On macOS, a cold socket-activated LaunchDaemon's listening socket is held
+            // by PID 1 (launchd) until the daemon spawns and calls accept(). XNU stamps
+            // that first client socket's LOCAL_PEERPID / LOCAL_PEERTOKEN with PID 1 at
+            // connect() time, whereas reconnecting after DAEMON_READY connects directly
+            // to the live daemon process.
+            if expected_uid == 0 && getsockopt(stream, sockopt::LocalPeerPid).ok() == Some(1) {
+                PeerCheck::LaunchdHandoff
+            } else {
+                PeerCheck::Rejected(err)
+            }
+        }
+    }
+}
+
+fn connect_daemon_socket_with_check<F>(
+    socket_path: &Path,
+    gateway: Option<IpAddr>,
+    stop: &AtomicBool,
+    mut check_peer: F,
+) -> io::Result<UnixStream>
+where
+    F: FnMut(&UnixStream) -> PeerCheck,
+{
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut handoff_retries = 0u8;
+    let mut stream = loop {
+        check_stop(stop)?;
+        let mut candidate = loop {
+            check_stop(stop)?;
+            match UnixStream::connect(socket_path) {
+                Ok(stream) => break stream,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Interrupted
+                            | ErrorKind::WouldBlock
+                            | ErrorKind::ConnectionRefused
+                    ) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        candidate.set_nonblocking(false)?;
+        candidate.set_read_timeout(Some(CHECK))?;
+        candidate.set_write_timeout(Some(CHECK))?;
+        // Wait for DAEMON_READY before checking peer identity (zero bytes sent so far).
+        // This guarantees launchd has spawned the helper and the helper has verified us
+        // before we inspect or retry a PID-1 launchd handoff connection.
+        read_ready(&mut candidate, stop)?;
+        match check_peer(&candidate) {
+            PeerCheck::Verified => break candidate,
+            PeerCheck::LaunchdHandoff if handoff_retries < 5 && Instant::now() < deadline => {
+                handoff_retries += 1;
+                drop(candidate);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            PeerCheck::LaunchdHandoff => return Err(denied()),
+            PeerCheck::Rejected(err) => return Err(err),
+        }
+    };
+    if let Some(gateway) = gateway {
+        write_gateway(&mut stream, gateway, stop)?;
+    }
+    Ok(stream)
+}
+
 fn connect_daemon_socket(
     socket_path: &Path,
     expected_uid: u32,
@@ -781,36 +873,9 @@ fn connect_daemon_socket(
     gateway: Option<IpAddr>,
     stop: &AtomicBool,
 ) -> io::Result<UnixStream> {
-    let start = Instant::now();
-    let mut stream = loop {
-        check_stop(stop)?;
-        match UnixStream::connect(socket_path) {
-            Ok(stream) => break stream,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::ConnectionRefused
-                ) && start.elapsed() < Duration::from_secs(2) =>
-            {
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            Err(e) => return Err(e),
-        }
-    };
-    if let Some(requirement) = server_requirement {
-        verify_peer(&stream, expected_uid, None, requirement)?;
-    } else if getsockopt(&stream, sockopt::LocalPeerCred)?.uid() != expected_uid {
-        return Err(denied());
-    }
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(CHECK))?;
-    stream.set_write_timeout(Some(CHECK))?;
-    read_ready(&mut stream, stop)?;
-    if let Some(gateway) = gateway {
-        write_gateway(&mut stream, gateway, stop)?;
-    }
-    Ok(stream)
+    connect_daemon_socket_with_check(socket_path, gateway, stop, |stream| {
+        check_daemon_peer(stream, expected_uid, server_requirement)
+    })
 }
 
 /// Install or update the persistent LaunchDaemon with a single admin prompt.
@@ -1747,6 +1812,62 @@ mod tests {
         let err = connect_daemon_socket(&sock, uid, None, None, &stop).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         reject_server.join().unwrap().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_socket_retries_launchd_cold_handoff_and_rejects_untrusted_peers() {
+        let dir = mkdtemp("/private/tmp/inode-handoff.XXXXXXXX").unwrap();
+        let sock = dir.join("helper.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let stop = AtomicBool::new(false);
+        let gateway = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+
+        // 1. Cold-start launchd handoff: first connection receives DAEMON_READY, sees PID-1
+        // handoff, disconnects with zero bytes sent, then reconnects and sends gateway on #2.
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            s1.write_all(&[DAEMON_READY]).unwrap();
+            assert_eq!(read_first_byte(&mut s1).unwrap(), None);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            s2.write_all(&[DAEMON_READY]).unwrap();
+            let mut addr = [0u8; 16];
+            s2.read_exact(&mut addr).unwrap();
+            assert_eq!(IpAddr::V6(Ipv6Addr::from(addr)).to_canonical(), gateway);
+            listener
+        });
+
+        let mut attempts = 0usize;
+        let stream = connect_daemon_socket_with_check(&sock, Some(gateway), &stop, |_| {
+            attempts += 1;
+            if attempts == 1 {
+                PeerCheck::LaunchdHandoff
+            } else {
+                PeerCheck::Verified
+            }
+        })
+        .unwrap();
+        drop(stream);
+        assert_eq!(attempts, 2);
+        let listener = server.join().unwrap();
+
+        // 2. Non-launchd peer rejection fails closed immediately without retrying or sending bytes.
+        let reject_server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(&[DAEMON_READY]).unwrap();
+            assert_eq!(read_first_byte(&mut s).unwrap(), None);
+        });
+        let mut reject_attempts = 0usize;
+        let err = connect_daemon_socket_with_check(&sock, Some(gateway), &stop, |_| {
+            reject_attempts += 1;
+            PeerCheck::Rejected(denied())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(reject_attempts, 1);
+        reject_server.join().unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }
