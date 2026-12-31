@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import Security
+import ServiceManagement
 
 enum TunnelAuthorizationMode: String, CaseIterable, Identifiable {
   case manual
@@ -99,14 +100,14 @@ final class TunnelAuthorization: ObservableObject {
   typealias HelperRunner = @Sendable (TunnelDaemonCommand) -> (status: Int32, output: String)
 
   private static let modeKey = "TunnelAuthorizationMode"
-  private static let promptedKey = "HasPromptedBackgroundService.v1"
+  private static let dismissedUpdateKey = "DismissedDaemonUpdateSignature.v1"
   private let defaults: UserDefaults?
   private let runner: HelperRunner
-  private let appVersion: String?
+  private let bundledServiceVersion: String?
   private var refreshGeneration = 0
-  private var hasPromptedInstall: Bool
+  private var dismissedUpdateSignature: String?
 
-  @Published private(set) var mode: TunnelAuthorizationMode
+  @Published private(set) var mode: TunnelAuthorizationMode?
   @Published private(set) var daemonStatus: TunnelDaemonStatus = .checking
   @Published private(set) var installedVersion: String?
   @Published private(set) var targetVersion: String?
@@ -115,10 +116,22 @@ final class TunnelAuthorization: ObservableObject {
   @Published private(set) var busy = false
   @Published private(set) var notice: AppMessage?
   @Published private(set) var isError = false
-  @Published var showingInstallPrompt = false
+  @Published var showingUpdatePrompt = false
   var onIdle: (() -> Void)?
 
+  var hasChosenMode: Bool { mode != nil }
+  var needsModeChoice: Bool { mode == nil }
   var useDaemon: Bool { mode == .daemon }
+  var hasServiceUpdate: Bool { daemonStatus == .needsUpdate }
+
+  private var updateSignature: String? {
+    guard daemonStatus == .needsUpdate else { return nil }
+    let installed = installedVersion ?? "unknown"
+    let installedDigest = installedHash ?? "unknown"
+    let target = targetVersion ?? bundledServiceVersion ?? "unknown"
+    let targetDigest = targetHash ?? "unknown"
+    return "\(installed)#\(installedDigest)->\(target)#\(targetDigest)"
+  }
 
   private var showHashDiff: Bool {
     daemonStatus == .needsUpdate && installedVersion != nil && installedVersion == targetVersion
@@ -141,7 +154,7 @@ final class TunnelAuthorization: ObservableObject {
   }
 
   var targetVersionText: String {
-    guard let version = targetVersion ?? appVersion else { return "—" }
+    guard let version = targetVersion ?? bundledServiceVersion else { return "—" }
     if showHashDiff, let targetHash {
       return "\(version) (\(targetHash))"
     }
@@ -150,21 +163,21 @@ final class TunnelAuthorization: ObservableObject {
 
   init(
     defaults: UserDefaults? = .standard,
-    appVersion: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+    serviceVersion: String? = Bundle.main.object(forInfoDictionaryKey: "VPNServiceVersion")
       as? String,
     runner: HelperRunner? = nil
   ) {
     self.defaults = defaults
-    self.appVersion = appVersion
-    self.targetVersion = appVersion
-    self.hasPromptedInstall = defaults?.bool(forKey: Self.promptedKey) ?? true
+    self.bundledServiceVersion = serviceVersion
+    self.targetVersion = serviceVersion
+    self.dismissedUpdateSignature = defaults?.string(forKey: Self.dismissedUpdateKey)
     self.runner = runner ?? { Self.defaultRunner($0) }
     if let raw = defaults?.string(forKey: Self.modeKey),
       let saved = TunnelAuthorizationMode(rawValue: raw)
     {
       mode = saved
     } else {
-      mode = .manual
+      mode = nil
     }
   }
 
@@ -173,6 +186,14 @@ final class TunnelAuthorization: ObservableObject {
     clearNotice()
     mode = next
     defaults?.set(next.rawValue, forKey: Self.modeKey)
+  }
+
+  func dismissUpdatePrompt() {
+    showingUpdatePrompt = false
+    if let signature = updateSignature {
+      dismissedUpdateSignature = signature
+      defaults?.set(signature, forKey: Self.dismissedUpdateKey)
+    }
   }
 
   func clearNotice() {
@@ -185,22 +206,29 @@ final class TunnelAuthorization: ObservableObject {
       daemonStatus = .unavailable
       installedVersion = nil
       installedHash = nil
+      showingUpdatePrompt = false
       return
     }
-    let details = TunnelDaemonDetails.parse(result.output, fallbackTargetVersion: appVersion)
+    let details = TunnelDaemonDetails.parse(
+      result.output, fallbackTargetVersion: bundledServiceVersion)
     daemonStatus = details.status
     installedVersion = details.installedVersion
     targetVersion = details.targetVersion
     installedHash = details.installedHash
     targetHash = details.targetHash
-    if !hasPromptedInstall {
-      if details.status == .notInstalled {
-        hasPromptedInstall = true
-        defaults?.set(true, forKey: Self.promptedKey)
-        showingInstallPrompt = true
-      } else if details.status == .installed {
-        hasPromptedInstall = true
-        defaults?.set(true, forKey: Self.promptedKey)
+    if mode == nil && (details.status == .installed || details.status == .needsUpdate) {
+      mode = .daemon
+      defaults?.set(TunnelAuthorizationMode.daemon.rawValue, forKey: Self.modeKey)
+    }
+    if details.status == .needsUpdate {
+      if let signature = updateSignature, signature != dismissedUpdateSignature {
+        showingUpdatePrompt = true
+      }
+    } else {
+      showingUpdatePrompt = false
+      if dismissedUpdateSignature != nil {
+        dismissedUpdateSignature = nil
+        defaults?.removeObject(forKey: Self.dismissedUpdateKey)
       }
     }
   }
@@ -252,12 +280,15 @@ final class TunnelAuthorization: ObservableObject {
       if succeeded {
         self.daemonStatus = successStatus
         if successStatus == .installed {
-          self.installedVersion = self.targetVersion ?? self.appVersion
+          self.installedVersion = self.targetVersion ?? self.bundledServiceVersion
           self.installedHash = self.targetHash
         } else {
           self.installedVersion = nil
           self.installedHash = nil
         }
+        self.showingUpdatePrompt = false
+        self.dismissedUpdateSignature = nil
+        self.defaults?.removeObject(forKey: Self.dismissedUpdateKey)
         self.mode = successMode
         self.defaults?.set(successMode.rawValue, forKey: Self.modeKey)
         self.notice = AppMessage(successKey)
@@ -345,4 +376,81 @@ final class TunnelAuthorization: ObservableObject {
       return (-1, "")
     }
   }
+}
+
+enum LaunchAtLoginStatus: Equatable {
+  case disabled
+  case enabled
+  case requiresApproval
+}
+
+@MainActor
+final class LaunchAtLogin: ObservableObject {
+  struct Backend: Sendable {
+    let status: @Sendable () -> LaunchAtLoginStatus
+    let register: @Sendable () throws -> Void
+    let unregister: @Sendable () throws -> Void
+    let openSettings: @MainActor @Sendable () -> Void
+  }
+
+  private let backend: Backend
+  @Published private(set) var status: LaunchAtLoginStatus
+  @Published private(set) var error: AppMessage?
+
+  var isEnabled: Bool { status == .enabled || status == .requiresApproval }
+  var needsApproval: Bool { status == .requiresApproval }
+
+  init(backend: Backend? = nil) {
+    let resolved = backend ?? Self.liveBackend
+    self.backend = resolved
+    self.status = resolved.status()
+  }
+
+  func refresh() {
+    status = backend.status()
+  }
+
+  func clearError() {
+    error = nil
+  }
+
+  func setEnabled(_ enabled: Bool) {
+    error = nil
+    do {
+      if enabled {
+        try backend.register()
+      } else {
+        try backend.unregister()
+      }
+      status = backend.status()
+    } catch {
+      status = backend.status()
+      self.error = AppMessage("settings.launchAtLoginFailed")
+    }
+  }
+
+  func openSystemSettings() {
+    backend.openSettings()
+  }
+
+  static let previewBackend = Backend(
+    status: { .disabled },
+    register: {},
+    unregister: {},
+    openSettings: {}
+  )
+
+  private static let liveBackend = Backend(
+    status: {
+      switch SMAppService.mainApp.status {
+      case .enabled: return .enabled
+      case .requiresApproval: return .requiresApproval
+      case .notRegistered, .notFound: return .disabled
+      @unknown default: return .disabled
+      }
+    },
+    register: { try SMAppService.mainApp.register() },
+    unregister: { try SMAppService.mainApp.unregister() },
+    openSettings: { SMAppService.openSystemSettingsLoginItems() }
+  )
 }

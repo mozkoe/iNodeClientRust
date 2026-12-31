@@ -15,13 +15,7 @@ fn main() -> io::Result<()> {
         .nth(1)
         .ok_or(io::ErrorKind::InvalidInput)?;
     let config = std::fs::read_to_string(file)?;
-    let mut request = Request {
-        config,
-        username: String::new(),
-        password: String::new(),
-        reconnect: false,
-        use_daemon: false,
-    };
+    let mut request = Request::with_config(config);
     // Only the fixture's pipe carries the synthetic account and password.
     if request.config.lines().any(|line| line == "auth-user-pass") {
         let mut input = Zeroizing::new(String::new());

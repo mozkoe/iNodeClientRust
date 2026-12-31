@@ -5,6 +5,8 @@ struct PasswordInput: View {
   @ObservedObject private var languages = LanguageStore.shared
   @Binding var text: String
   @Binding var visible: Bool
+  var placeholder: String? = nil
+  var accessibilityTitle: String? = nil
   let submit: () -> Void
   @FocusState private var focus: Mode?
 
@@ -23,18 +25,18 @@ struct PasswordInput: View {
     HStack(spacing: 5) {
       Group {
         if visible {
-          TextField(L("password.placeholder"), text: $text)
+          TextField(placeholder ?? L("password.placeholder"), text: $text)
             .autocorrectionDisabled()
             .focused($focus, equals: .shown)
             .onAppear { if visible { focus = .shown } }
         } else {
-          SecureField(L("password.placeholder"), text: $text)
+          SecureField(placeholder ?? L("password.placeholder"), text: $text)
             .textContentType(.password)
             .focused($focus, equals: .hidden)
         }
       }
       .lineLimit(1)
-      .accessibilityLabel(L("password.label"))
+      .accessibilityLabel(accessibilityTitle ?? L("password.label"))
       .privacySensitive()
       .onSubmit {
         hide()

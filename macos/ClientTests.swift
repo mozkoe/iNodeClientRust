@@ -192,40 +192,117 @@
     }
 
     static func tunnelAuthorization(_ preferences: UserDefaults) async throws {
-      let auth = TunnelAuthorization(defaults: preferences) { command in
+      // Fresh install defaults to unset authorization preference and minimal Keychain access.
+      let keychain = KeychainAuthorization(defaults: preferences)
+      precondition(!keychain.isAuthorized)
+      keychain.authorize()
+      precondition(keychain.isAuthorized && KeychainAuthorization(defaults: preferences).isAuthorized)
+      keychain.revoke()
+      precondition(!keychain.isAuthorized && !KeychainAuthorization(defaults: preferences).isAuthorized)
+      // Explicit opt-out must stay off even if saved passwords exist.
+      precondition(
+        !KeychainAuthorization(defaults: preferences, migrateFromExistingSavedPasswords: true)
+          .isAuthorized)
+      keychain.authorize()
+
+      // Upgrading from an earlier version with existing saved passwords preserves Keychain opt-in.
+      let upgradeKeychainSuite = "io.github.mozkoe.keychain.upgrade." + UUID().uuidString
+      let upgradeKeychainPrefs = UserDefaults(suiteName: upgradeKeychainSuite)!
+      defer { upgradeKeychainPrefs.removePersistentDomain(forName: upgradeKeychainSuite) }
+      let migratedKeychain = KeychainAuthorization(
+        defaults: upgradeKeychainPrefs, migrateFromExistingSavedPasswords: true)
+      precondition(
+        migratedKeychain.isAuthorized
+          && KeychainAuthorization(defaults: upgradeKeychainPrefs).isAuthorized)
+
+      let auth = TunnelAuthorization(defaults: preferences, serviceVersion: "1.0.0") { command in
         switch command {
-        case .status: return (0, "NOT_INSTALLED")
+        case .status: return (0, "NOT_INSTALLED\nTARGET_VERSION 1.0.0\nTARGET_HASH 2222bbbb")
         case .install: return (0, "INSTALLED")
         case .uninstall: return (0, "NOT_INSTALLED")
         }
       }
-      precondition(auth.mode == .manual && !auth.useDaemon && auth.daemonStatus == .checking)
-      precondition(!auth.showingInstallPrompt)
+      precondition(
+        auth.mode == nil && auth.needsModeChoice && !auth.hasChosenMode && !auth.useDaemon
+          && auth.daemonStatus == .checking)
+      precondition(!auth.showingUpdatePrompt)
       auth.refreshStatus()
       while auth.daemonStatus == .checking { try await Task.sleep(nanoseconds: 10_000_000) }
-      precondition(auth.daemonStatus == .notInstalled && auth.showingInstallPrompt)
-      auth.showingInstallPrompt = false
+      // Never prompt for daemon install on startup when not installed.
+      precondition(
+        auth.daemonStatus == .notInstalled && !auth.showingUpdatePrompt
+          && auth.targetVersionText == "1.0.0")
 
-      // Subsequent launches with the same preferences must not prompt again.
-      let relaunched = TunnelAuthorization(defaults: preferences) { _ in (0, "NOT_INSTALLED") }
-      relaunched.refreshStatus()
-      while relaunched.daemonStatus == .checking { try await Task.sleep(nanoseconds: 10_000_000) }
-      precondition(relaunched.daemonStatus == .notInstalled && !relaunched.showingInstallPrompt)
+      // Outdated installed helper with an independent service version triggers an explicit update prompt.
+      let updateSuite = "io.github.mozkoe.tests." + UUID().uuidString
+      let updatePrefs = UserDefaults(suiteName: updateSuite)!
+      defer { updatePrefs.removePersistentDomain(forName: updateSuite) }
+      let outdated = TunnelAuthorization(defaults: updatePrefs, serviceVersion: "1.0.0") { _ in
+        (
+          0,
+          "NEEDS_UPDATE\nINSTALLED_VERSION 0.2.11\nTARGET_VERSION 1.0.0\nINSTALLED_HASH 1111aaaa\nTARGET_HASH 2222bbbb"
+        )
+      }
+      outdated.refreshStatus()
+      while outdated.daemonStatus == .checking { try await Task.sleep(nanoseconds: 10_000_000) }
+      precondition(
+        outdated.daemonStatus == .needsUpdate && outdated.hasServiceUpdate
+          && outdated.showingUpdatePrompt && outdated.installedVersionText == "0.2.11"
+          && outdated.targetVersionText == "1.0.0")
+      outdated.dismissUpdatePrompt()
+      precondition(!outdated.showingUpdatePrompt)
 
-      // Fresh launch when daemon is already installed must never prompt.
+      // Dismissing the same mismatch suppresses repeat alerts on relaunch, while a newer service version alerts again.
+      let relaunchedSame = TunnelAuthorization(defaults: updatePrefs, serviceVersion: "1.0.0") {
+        _ in
+        (
+          0,
+          "NEEDS_UPDATE\nINSTALLED_VERSION 0.2.11\nTARGET_VERSION 1.0.0\nINSTALLED_HASH 1111aaaa\nTARGET_HASH 2222bbbb"
+        )
+      }
+      relaunchedSame.refreshStatus()
+      while relaunchedSame.daemonStatus == .checking {
+        try await Task.sleep(nanoseconds: 10_000_000)
+      }
+      precondition(relaunchedSame.hasServiceUpdate && !relaunchedSame.showingUpdatePrompt)
+
+      let relaunchedNewer = TunnelAuthorization(defaults: updatePrefs, serviceVersion: "1.1.0") {
+        _ in
+        (
+          0,
+          "NEEDS_UPDATE\nINSTALLED_VERSION 0.2.11\nTARGET_VERSION 1.1.0\nINSTALLED_HASH 1111aaaa\nTARGET_HASH 3333cccc"
+        )
+      }
+      relaunchedNewer.refreshStatus()
+      while relaunchedNewer.daemonStatus == .checking {
+        try await Task.sleep(nanoseconds: 10_000_000)
+      }
+      precondition(
+        relaunchedNewer.hasServiceUpdate && relaunchedNewer.showingUpdatePrompt
+          && relaunchedNewer.targetVersionText == "1.1.0")
+
+      // Fresh launch when daemon is already installed must never show an update prompt.
       let installedSuite = "io.github.mozkoe.tests." + UUID().uuidString
       let installedPrefs = UserDefaults(suiteName: installedSuite)!
       defer { installedPrefs.removePersistentDomain(forName: installedSuite) }
-      let alreadyInstalled = TunnelAuthorization(defaults: installedPrefs) { _ in (0, "INSTALLED") }
+      let alreadyInstalled = TunnelAuthorization(defaults: installedPrefs, serviceVersion: "1.0.0")
+      { _ in
+        (0, "INSTALLED\nINSTALLED_VERSION 1.0.0\nTARGET_VERSION 1.0.0")
+      }
       alreadyInstalled.refreshStatus()
       while alreadyInstalled.daemonStatus == .checking {
         try await Task.sleep(nanoseconds: 10_000_000)
       }
-      precondition(alreadyInstalled.daemonStatus == .installed && !alreadyInstalled.showingInstallPrompt)
+      precondition(
+        alreadyInstalled.daemonStatus == .installed && !alreadyInstalled.showingUpdatePrompt
+          && alreadyInstalled.installedVersionText == "1.0.0"
+          && alreadyInstalled.mode == .daemon)
 
       auth.selectMode(.daemon)
-      precondition(auth.mode == .daemon && auth.useDaemon)
-      let restored = TunnelAuthorization(defaults: preferences) { _ in (0, "INSTALLED") }
+      precondition(auth.mode == .daemon && auth.hasChosenMode && auth.useDaemon)
+      let restored = TunnelAuthorization(defaults: preferences, serviceVersion: "1.0.0") { _ in
+        (0, "INSTALLED")
+      }
       precondition(restored.mode == .daemon && restored.useDaemon)
 
       var becameIdle = false
@@ -234,6 +311,7 @@
       while auth.busy { try await Task.sleep(nanoseconds: 10_000_000) }
       precondition(
         becameIdle && auth.daemonStatus == .installed && auth.mode == .daemon
+          && auth.installedVersion == "1.0.0"
           && auth.notice?.key == "settings.authInstalled" && !auth.isError)
 
       auth.uninstallDaemon()
@@ -242,7 +320,7 @@
         auth.daemonStatus == .notInstalled && auth.mode == .manual
           && auth.notice?.key == "settings.authUninstalled" && !auth.isError)
 
-      let cancelled = TunnelAuthorization(defaults: nil) { command in
+      let cancelled = TunnelAuthorization(defaults: nil, serviceVersion: "1.0.0") { command in
         command == .status ? (0, "NOT_INSTALLED") : (0, "CANCELLED")
       }
       cancelled.installDaemon()
@@ -250,33 +328,35 @@
       precondition(
         cancelled.daemonStatus == .notInstalled && cancelled.notice == nil && !cancelled.isError)
 
-      let failing = TunnelAuthorization(defaults: nil) { command in
+      let failing = TunnelAuthorization(defaults: nil, serviceVersion: "1.0.0") { command in
         command == .status ? (0, "NEEDS_UPDATE") : (1, "")
       }
       failing.installDaemon()
       while failing.busy { try await Task.sleep(nanoseconds: 10_000_000) }
       precondition(
-        failing.daemonStatus == .needsUpdate && failing.mode == .manual
+        failing.daemonStatus == .needsUpdate && failing.mode == .daemon
           && failing.notice?.key == "settings.authInstallFailed" && failing.isError)
 
       preferences.set("bogus-mode", forKey: "TunnelAuthorizationMode")
-      precondition(TunnelAuthorization(defaults: preferences) { _ in (0, "") }.mode == .manual)
+      precondition(
+        TunnelAuthorization(defaults: preferences, serviceVersion: "1.0.0") { _ in (0, "") }.mode
+          == nil)
       precondition(TunnelDaemonStatus.parse("INSTALLED") == .installed)
       precondition(TunnelDaemonStatus.parse("NEEDS_UPDATE") == .needsUpdate)
       precondition(TunnelDaemonStatus.parse("NOT_INSTALLED") == .notInstalled)
       precondition(TunnelDaemonStatus.parse("OTHER") == .unavailable)
 
       let diffVersions = TunnelDaemonDetails.parse(
-        "NEEDS_UPDATE\nINSTALLED_VERSION 0.2.9\nTARGET_VERSION 0.2.10\nINSTALLED_HASH 1111aaaa\nTARGET_HASH 2222bbbb"
+        "NEEDS_UPDATE\nINSTALLED_VERSION 0.2.11\nTARGET_VERSION 1.0.0\nINSTALLED_HASH 1111aaaa\nTARGET_HASH 2222bbbb"
       )
       precondition(
-        diffVersions.status == .needsUpdate && diffVersions.installedVersion == "0.2.9"
-          && diffVersions.targetVersion == "0.2.10")
+        diffVersions.status == .needsUpdate && diffVersions.installedVersion == "0.2.11"
+          && diffVersions.targetVersion == "1.0.0")
 
-      let sameVersionDiffHash = TunnelAuthorization(defaults: nil, appVersion: "0.2.10") { _ in
+      let sameVersionDiffHash = TunnelAuthorization(defaults: nil, serviceVersion: "1.0.0") { _ in
         (
           0,
-          "NEEDS_UPDATE\nINSTALLED_VERSION 0.2.10\nTARGET_VERSION 0.2.10\nINSTALLED_HASH 1111aaaa\nTARGET_HASH 2222bbbb"
+          "NEEDS_UPDATE\nINSTALLED_VERSION 1.0.0\nTARGET_VERSION 1.0.0\nINSTALLED_HASH 1111aaaa\nTARGET_HASH 2222bbbb"
         )
       }
       sameVersionDiffHash.refreshStatus()
@@ -284,9 +364,97 @@
         try await Task.sleep(nanoseconds: 10_000_000)
       }
       precondition(
-        sameVersionDiffHash.installedVersionText == "0.2.10 (1111aaaa)"
-          && sameVersionDiffHash.targetVersionText == "0.2.10 (2222bbbb)")
-      print("Tunnel authorization mode persistence and daemon actions passed.")
+        sameVersionDiffHash.installedVersionText == "1.0.0 (1111aaaa)"
+          && sameVersionDiffHash.targetVersionText == "1.0.0 (2222bbbb)")
+
+      // LaunchAtLogin defaults to unchecked and tracks register/unregister/approval/failure states.
+      final class MockLoginState: @unchecked Sendable {
+        var status: LaunchAtLoginStatus = .disabled
+        var shouldFail = false
+      }
+      let loginState = MockLoginState()
+      let login = LaunchAtLogin(
+        backend: .init(
+          status: { loginState.status },
+          register: {
+            if loginState.shouldFail { throw AppMessage("settings.launchAtLoginFailed") }
+            loginState.status = .enabled
+          },
+          unregister: {
+            if loginState.shouldFail { throw AppMessage("settings.launchAtLoginFailed") }
+            loginState.status = .disabled
+          },
+          openSettings: {}
+        )
+      )
+      precondition(!login.isEnabled && !login.needsApproval && login.error == nil)
+      login.setEnabled(true)
+      precondition(login.isEnabled && !login.needsApproval && login.error == nil)
+      login.setEnabled(false)
+      precondition(!login.isEnabled && login.error == nil)
+      loginState.status = .requiresApproval
+      login.refresh()
+      precondition(login.isEnabled && login.needsApproval)
+      loginState.shouldFail = true
+      login.setEnabled(false)
+      precondition(login.error?.key == "settings.launchAtLoginFailed")
+      login.clearError()
+      precondition(login.error == nil)
+
+      // AdvancedSettings defaults, persistence, dependent user-switch toggle, and sound validation.
+      let advSuite = "io.github.mozkoe.adv." + UUID().uuidString
+      let advPrefs = UserDefaults(suiteName: advSuite)!
+      defer { advPrefs.removePersistentDomain(forName: advSuite) }
+      let adv = AdvancedSettings(defaults: advPrefs)
+      precondition(
+        !adv.connectOnLaunch && adv.reconnectOnNetworkChange && !adv.flushDNSOnStateChange
+          && !adv.disconnectOnSleep && adv.reconnectOnWake && !adv.disconnectOnUserSwitch
+          && !adv.reconnectOnUserSwitch && adv.connectSound == .none
+          && adv.disconnectSound == .none)
+      adv.connectOnLaunch = true
+      adv.reconnectOnNetworkChange = false
+      adv.flushDNSOnStateChange = true
+      adv.disconnectOnSleep = true
+      adv.reconnectOnWake = false
+      adv.disconnectOnUserSwitch = true
+      adv.reconnectOnUserSwitch = true
+      adv.connectSound = .glass
+      adv.disconnectSound = .basso
+      let advReloaded = AdvancedSettings(defaults: advPrefs)
+      precondition(
+        advReloaded.connectOnLaunch && !advReloaded.reconnectOnNetworkChange
+          && advReloaded.flushDNSOnStateChange && advReloaded.disconnectOnSleep
+          && !advReloaded.reconnectOnWake && advReloaded.disconnectOnUserSwitch
+          && advReloaded.reconnectOnUserSwitch && advReloaded.connectSound == .glass
+          && advReloaded.disconnectSound == .basso)
+      // Turning off disconnectOnUserSwitch automatically clears reconnectOnUserSwitch.
+      advReloaded.disconnectOnUserSwitch = false
+      precondition(!advReloaded.reconnectOnUserSwitch)
+      // Unknown sound names fall back safely to .none.
+      advPrefs.set("NonExistentSound", forKey: "Advanced.ConnectSound")
+      precondition(AdvancedSettings(defaults: advPrefs).connectSound == .none)
+
+      // Engine session lifecycle callbacks fire once on online, unexpected drop, and disconnect.
+      var onlineHits = 0
+      var dropHits = 0
+      var disconnectHits = 0
+      let probeEngine = Engine()
+      probeEngine.onSessionOnline = { onlineHits += 1 }
+      probeEngine.onSessionUnexpectedDrop = { dropHits += 1 }
+      probeEngine.onSessionDisconnected = { disconnectHits += 1 }
+      var sample = VPNProfile()
+      sample.gateway = "vpn.example.org:443"
+      sample.username = "demo"
+      sample.reconnect = false
+      probeEngine.simulateSessionStateForTesting(profile: sample, running: true, online: false)
+      probeEngine.simulateConsumeForTesting("ONLINE")
+      precondition(onlineHits == 1 && dropHits == 0)
+      probeEngine.simulateConsumeForTesting("RECONNECTING")
+      probeEngine.simulateConsumeForTesting("RECONNECTING")
+      precondition(dropHits == 1)
+      probeEngine.simulateFinishForTesting()
+      precondition(dropHits == 1 && disconnectHits == 1)
+      print("Tunnel authorization, service versioning, keychain, launch-at-login and advanced settings passed.")
     }
 
     static func autoReconnect() async throws {
@@ -652,24 +820,27 @@
       }
       print("GitHub Release check, semantic versioning and incremental delta patch tests passed.")
 
-      // 5. Default VPN protocol tab ordering + last-used mode restoration on launch.
+      // 5. Multi-select & drag-reordered VPN protocols + last-used mode restoration on launch.
       let protoSuite = "io.github.mozkoe.proto." + UUID().uuidString
       let protoPrefs = UserDefaults(suiteName: protoSuite)!
       defer { protoPrefs.removePersistentDomain(forName: protoSuite) }
       let fresh = OpenVPN(defaults: protoPrefs)
       precondition(
         fresh.defaultProtocol == .h3c && !fresh.selected
+          && fresh.protocolOrder == [.h3c, .openvpn]
+          && fresh.enabledProtocols == [.h3c, .openvpn]
           && fresh.protocolTabOrder == [.h3c, .openvpn])
-      // Switching to OpenVPN without setting a default remembers last used mode, keeping H3C first.
+      // Switching to OpenVPN without reordering remembers last used mode, keeping H3C first.
       fresh.selectProtocol(true)
       let afterUseOpenVPN = OpenVPN(defaults: protoPrefs)
       precondition(
         afterUseOpenVPN.defaultProtocol == .h3c && afterUseOpenVPN.selected
           && afterUseOpenVPN.protocolTabOrder == [.h3c, .openvpn])
-      // Setting OpenVPN as default moves OpenVPN to the first tab.
-      afterUseOpenVPN.setDefaultProtocol(.openvpn, applyNow: true)
+      // Reordering OpenVPN to first place moves OpenVPN to the first tab and applies immediately.
+      afterUseOpenVPN.moveProtocol(.openvpn, to: .h3c, applyNow: true)
       precondition(
         afterUseOpenVPN.defaultProtocol == .openvpn && afterUseOpenVPN.selected
+          && afterUseOpenVPN.protocolOrder == [.openvpn, .h3c]
           && afterUseOpenVPN.protocolTabOrder == [.openvpn, .h3c])
       // Switching back to H3C SSL keeps OpenVPN first, and next launch restores last used H3C SSL.
       afterUseOpenVPN.selectProtocol(false)
@@ -677,18 +848,39 @@
       let relaunched = OpenVPN(defaults: protoPrefs)
       precondition(
         relaunched.defaultProtocol == .openvpn && !relaunched.selected
+          && relaunched.protocolOrder == [.openvpn, .h3c]
           && relaunched.protocolTabOrder == [.openvpn, .h3c])
-      // When default is set before any explicit tab switch, launch starts on that default protocol.
-      let freshDefaultSuite = "io.github.mozkoe.proto.default." + UUID().uuidString
-      let freshDefaultPrefs = UserDefaults(suiteName: freshDefaultSuite)!
-      defer { freshDefaultPrefs.removePersistentDomain(forName: freshDefaultSuite) }
-      let firstRun = OpenVPN(defaults: freshDefaultPrefs)
-      firstRun.setDefaultProtocol(.openvpn, applyNow: false)
-      let launchWithDefaultOnly = OpenVPN(defaults: freshDefaultPrefs)
+      // Disabling H3C SSL switches immediately to OpenVPN; disabling the last remaining protocol is blocked.
+      precondition(relaunched.toggleProtocol(.h3c, applyNow: true))
       precondition(
-        launchWithDefaultOnly.defaultProtocol == .openvpn && launchWithDefaultOnly.selected
-          && launchWithDefaultOnly.protocolTabOrder == [.openvpn, .h3c])
-      print("Default VPN protocol preference persistence passed.")
+        relaunched.selected && relaunched.enabledProtocols == [.openvpn]
+          && relaunched.protocolOrder == [.openvpn, .h3c])
+      precondition(!relaunched.canDisableProtocol(.openvpn))
+      precondition(!relaunched.toggleProtocol(.openvpn, applyNow: true))
+      precondition(relaunched.enabledProtocols == [.openvpn])
+      // Attempting to select a disabled protocol is ignored.
+      relaunched.selectProtocol(false)
+      precondition(relaunched.selected)
+      // Relaunch with H3C disabled ignores any stale last-used H3C value and stays on OpenVPN.
+      protoPrefs.set("h3c", forKey: "VPNProtocol")
+      let singleProtoRelaunch = OpenVPN(defaults: protoPrefs)
+      precondition(
+        singleProtoRelaunch.selected && singleProtoRelaunch.enabledProtocols == [.openvpn]
+          && singleProtoRelaunch.protocolTabOrder == [.openvpn])
+      // Re-enabling H3C restores it in its configured order.
+      precondition(singleProtoRelaunch.toggleProtocol(.h3c, applyNow: true))
+      precondition(singleProtoRelaunch.enabledProtocols == [.openvpn, .h3c])
+      // Legacy DefaultVPNProtocol migration without new order/enabled keys.
+      let legacySuite = "io.github.mozkoe.proto.legacy." + UUID().uuidString
+      let legacyPrefs = UserDefaults(suiteName: legacySuite)!
+      defer { legacyPrefs.removePersistentDomain(forName: legacySuite) }
+      legacyPrefs.set("openvpn", forKey: "DefaultVPNProtocol")
+      let migrated = OpenVPN(defaults: legacyPrefs)
+      precondition(
+        migrated.defaultProtocol == .openvpn && migrated.selected
+          && migrated.protocolOrder == [.openvpn, .h3c]
+          && migrated.enabledProtocols == [.openvpn, .h3c])
+      print("Multi-select & reorderable VPN protocol preferences passed.")
     }
   }
 #endif

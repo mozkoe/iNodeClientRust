@@ -236,9 +236,43 @@ private struct KeychainVault: ProfileVault {
   }
 }
 
+/// Tracks explicit user opt-in for macOS Keychain access so the app never
+/// requests Keychain permission automatically on first launch.
+@MainActor
+final class KeychainAuthorization: ObservableObject {
+  private static let authorizedKey = "KeychainAccessAuthorized.v1"
+  private let defaults: UserDefaults?
+  @Published private(set) var isAuthorized: Bool
+
+  init(defaults: UserDefaults? = .standard, migrateFromExistingSavedPasswords: Bool = false) {
+    self.defaults = defaults
+    if let stored = defaults?.object(forKey: Self.authorizedKey) as? Bool {
+      self.isAuthorized = stored
+    } else if migrateFromExistingSavedPasswords {
+      self.isAuthorized = true
+      defaults?.set(true, forKey: Self.authorizedKey)
+    } else {
+      self.isAuthorized = false
+    }
+  }
+
+  func authorize() {
+    guard !isAuthorized else { return }
+    isAuthorized = true
+    defaults?.set(true, forKey: Self.authorizedKey)
+  }
+
+  func revoke() {
+    guard isAuthorized else { return }
+    isAuthorized = false
+    defaults?.set(false, forKey: Self.authorizedKey)
+  }
+}
+
 @MainActor
 final class ProfileStore: ObservableObject {
   @Published private(set) var profiles: [VPNProfile] = []
+  var changed: (() -> Void)?
   private enum LoadIssue { case read, rollback }
   private var loadIssue: LoadIssue?
   var loadProblem: String? { loadFailure?.text }
@@ -295,6 +329,7 @@ final class ProfileStore: ObservableObject {
       throw error
     }
     profiles = next
+    changed?()
   }
 
   private func savedIdentity(_ profile: VPNProfile) -> Bool {
@@ -302,6 +337,14 @@ final class ProfileStore: ObservableObject {
       && profiles.contains {
         $0.id == profile.id && $0.saveUsername && $0.savePassword && $0.account == profile.account
       }
+  }
+
+  func hasSavedPassword(for profile: VPNProfile) -> Bool {
+    savedIdentity(profile)
+  }
+
+  var hasAnySavedPassword: Bool {
+    profiles.contains { $0.saveUsername && $0.savePassword }
   }
 
   // A confirmed leaf is an additional Keychain identity boundary. Never

@@ -17,8 +17,19 @@ struct Desktop {
   static func main() {
     if CommandLine.arguments.dropFirst().first == "--check-ovpn" {
       guard CommandLine.arguments.count == 3 else { exit(2) }
+      let rawTmp = FileManager.default.temporaryDirectory.path
+      let resolvedTmp: String
+      if let real = realpath(rawTmp, nil) {
+        resolvedTmp = String(cString: real)
+        free(real)
+      } else {
+        resolvedTmp = rawTmp
+      }
+      let tempDir = URL(fileURLWithPath: resolvedTmp, isDirectory: true)
+        .appendingPathComponent("inode-check-ovpn-\(UUID().uuidString)", isDirectory: true)
+      defer { try? FileManager.default.removeItem(at: tempDir) }
       do {
-        let vpn = OpenVPN(defaults: nil)
+        let vpn = OpenVPN(defaults: nil, profilesDirectory: tempDir)
         let candidate = try vpn.prepareImport(URL(fileURLWithPath: CommandLine.arguments[2]))
         let engine = Engine()
         engine.startOpenVPN(candidate.request, checkOnly: true)
@@ -192,25 +203,47 @@ struct Desktop {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var window: NSWindow!
   private var item: NSStatusItem!
+  private var lastAutoHeight: CGFloat = 0
   private let engine = Engine()
   #if PREVIEW
-    private let openVPN = OpenVPN(defaults: nil)
+    private let openVPN = OpenVPN(
+      defaults: nil,
+      profilesDirectory: URL(fileURLWithPath: "/private/tmp").appendingPathComponent(
+        "inode-preview-ovpn-\(UUID().uuidString)", isDirectory: true))
     private let authorization = TunnelAuthorization(defaults: nil) { _ in (0, "NOT_INSTALLED") }
+    private let launchAtLogin = LaunchAtLogin(backend: LaunchAtLogin.previewBackend)
+    private let advanced = AdvancedSettings(defaults: nil)
   #else
     private let openVPN = OpenVPN()
     private let authorization = TunnelAuthorization()
+    private let launchAtLogin = LaunchAtLogin()
+    private let advanced = AdvancedSettings()
   #endif
   private let store = ProfileStore()
+  private let keychain: KeychainAuthorization
   private let updater = AppUpdater()
-  private let stateItem = NSMenuItem()
-  private let stopItem = NSMenuItem(
-    title: L("menu.disconnect"), action: #selector(disconnect), keyEquivalent: "")
+  private let menuBridge = MenuBridge()
+  private let statusMenu = NSMenu()
   private let pathMonitor = NWPathMonitor()
   private let pathQueue = DispatchQueue(label: "io.github.mozkoe.inode.path-monitor")
   private var quitting = false
+  private var pendingWakeReconnect = false
+  private var pendingUserSwitchReconnect = false
+  private var deferredReconnectTask: Task<Void, Never>?
+
+  override init() {
+    #if PREVIEW
+      self.keychain = KeychainAuthorization(defaults: nil)
+    #else
+      self.keychain = KeychainAuthorization(
+        defaults: .standard,
+        migrateFromExistingSavedPasswords: store.hasAnySavedPassword || openVPN.hasAnySavedPassword)
+    #endif
+    super.init()
+  }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     #if PREVIEW
@@ -223,9 +256,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       self?.makeMenus()
       self?.updateMenu()
     }
-    engine.configureAutoReconnect(store: store, authorization: authorization)
+    engine.configureAutoReconnect(store: store, authorization: authorization, keychain: keychain)
+    syncAdvancedSettings()
+    advanced.changed = { [weak self] in self?.syncAdvancedSettings() }
     #if !PREVIEW
       engine.configureLogStore(LocalConfig())
+      engine.onSessionOnline = { [weak self] in
+        guard let self else { return }
+        self.advanced.connectSound.play()
+        if self.advanced.flushDNSOnStateChange { AdvancedSettings.flushDNSCache() }
+      }
+      engine.onSessionUnexpectedDrop = { [weak self] in
+        self?.advanced.disconnectSound.play()
+      }
+      engine.onSessionDisconnected = { [weak self] in
+        guard let self else { return }
+        if self.advanced.flushDNSOnStateChange { AdvancedSettings.flushDNSCache() }
+      }
     #endif
     let workspaceCenter = NSWorkspace.shared.notificationCenter
     workspaceCenter.addObserver(
@@ -234,6 +281,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     workspaceCenter.addObserver(
       self, selector: #selector(systemDidWake), name: NSWorkspace.didWakeNotification,
       object: nil)
+    workspaceCenter.addObserver(
+      self, selector: #selector(sessionDidResignActive),
+      name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+    workspaceCenter.addObserver(
+      self, selector: #selector(sessionDidBecomeActive),
+      name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
     let distributedCenter = DistributedNotificationCenter.default()
     distributedCenter.addObserver(
       self, selector: #selector(screenDidLock), name: Notification.Name("com.apple.screenIsLocked"),
@@ -257,11 +310,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let content = NSHostingView(
       rootView: ClientView(
         engine: engine, store: store, openVPN: openVPN, authorization: authorization,
-        updater: updater))
+        keychain: keychain, launchAtLogin: launchAtLogin, advanced: advanced, updater: updater,
+        menuBridge: menuBridge))
     content.safeAreaRegions = []
-    let minSize = NSSize(width: 440, height: 532)
+    let minSize = NSSize(width: 360, height: 300)
+    let initialHeight: CGFloat = openVPN.protocolTabOrder.count > 1 ? 498 : 458
+    let initialSize = NSSize(width: 360, height: initialHeight)
     window = NSWindow(
-      contentRect: NSRect(origin: .zero, size: minSize),
+      contentRect: NSRect(origin: .zero, size: initialSize),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered, defer: false)
     window.title = "iNodeClientRust"
@@ -273,10 +329,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     window.collectionBehavior.insert(.fullScreenPrimary)
     window.contentView = content
     window.contentMinSize = minSize
-    window.setContentSize(minSize)
+    window.setContentSize(initialSize)
+    lastAutoHeight = initialHeight
     window.center()
     engine.changed = { [weak self] in self?.updateMenu() }
     openVPN.changed = { [weak self] in self?.updateMenu() }
+    store.changed = { [weak self] in self?.updateMenu() }
+    menuBridge.onStateChanged = { [weak self] in self?.updateMenu() }
+    menuBridge.onBringToFront = { [weak self] in self?.showWindow() }
+    menuBridge.onPreferredHeightChanged = { [weak self] height in
+      self?.adjustWindowHeight(to: height)
+    }
     updateMenu()
     #if PREVIEW
       window.orderFrontRegardless()
@@ -335,30 +398,154 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       self
     NSApp.mainMenu = main
 
-    if item == nil { item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength) }
-    stateItem.menu?.removeItem(stateItem)
-    stopItem.menu?.removeItem(stopItem)
-    stopItem.title = L("menu.disconnect")
-    let menu = NSMenu()
-    menu.autoenablesItems = false
-    stateItem.isEnabled = false
-    menu.addItem(stateItem)
-    menu.addItem(.separator())
-    menu.addItem(withTitle: L("menu.open"), action: #selector(showWindow), keyEquivalent: "")
-      .target =
-      self
-    stopItem.target = self
-    menu.addItem(stopItem)
-    menu.addItem(.separator())
-    menu.addItem(
-      withTitle: L("menu.quit"), action: #selector(NSApplication.terminate(_:)),
-      keyEquivalent: "q")
-    item.menu = menu
+    if item == nil {
+      item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+      statusMenu.autoenablesItems = false
+      statusMenu.delegate = self
+      item.menu = statusMenu
+    }
+    populateQuickMenu(statusMenu, includeQuit: true, useColoredHeader: true)
   }
+
+  private var statusTitle: String {
+    (openVPN.selected ? "OpenVPN" : "H3C SSL") + " · " + engine.label
+  }
+
+  private var isStatusGreen: Bool {
+    engine.online
+  }
+
+  private var currentProfileDisplayName: String {
+    let raw: String
+    if openVPN.selected {
+      raw = openVPN.activeTitle
+    } else if !menuBridge.activeH3CProfileName.isEmpty {
+      raw = menuBridge.activeH3CProfileName
+    } else {
+      raw = store.profiles.first?.name ?? L("profile.name")
+    }
+    return Self.truncatedMenuText(raw, limit: 24)
+  }
+
+  private static func truncatedMenuText(_ text: String, limit: Int) -> String {
+    guard text.count > limit else { return text }
+    return String(text.prefix(max(1, limit - 1))) + "…"
+  }
+
+  private func populateQuickMenu(
+    _ menu: NSMenu, includeQuit: Bool, useColoredHeader: Bool
+  ) {
+    menu.removeAllItems()
+    menu.autoenablesItems = false
+
+    let headerTitle = statusTitle
+    let headerItem = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
+    headerItem.isEnabled = false
+    if useColoredHeader {
+      headerItem.view = MenuStatusHeaderView(title: headerTitle, activeGreen: isStatusGreen)
+    }
+    menu.addItem(headerItem)
+    menu.addItem(.separator())
+
+    let actionItem: NSMenuItem
+    if engine.active {
+      let disconnectTitle =
+        engine.online ? L("menu.disconnect") : L("client.cancelConnect")
+      actionItem = NSMenuItem(
+        title: disconnectTitle, action: #selector(disconnect), keyEquivalent: "")
+      actionItem.isEnabled = engine.state != "STOPPING"
+    } else {
+      let connectTitle =
+        menuBridge.hasConnectedOnce ? L("menu.continueConnect") : L("menu.connect")
+      actionItem = NSMenuItem(
+        title: connectTitle, action: #selector(quickConnect), keyEquivalent: "")
+      actionItem.isEnabled = true
+    }
+    actionItem.target = self
+    menu.addItem(actionItem)
+
+    let enabledProtocols = openVPN.enabledProtocols
+    let profileItem = NSMenuItem(
+      title: L("menu.profile", currentProfileDisplayName), action: nil, keyEquivalent: "")
+    profileItem.isEnabled = !engine.active
+    let profileMenu = NSMenu()
+    profileMenu.autoenablesItems = false
+    let showSections = enabledProtocols.count > 1
+    for (index, proto) in enabledProtocols.enumerated() {
+      if showSections {
+        if index > 0 { profileMenu.addItem(.separator()) }
+        let categoryItem = NSMenuItem(title: proto.title, action: nil, keyEquivalent: "")
+        categoryItem.isEnabled = false
+        profileMenu.addItem(categoryItem)
+      }
+      switch proto {
+      case .h3c:
+        if store.profiles.isEmpty {
+          let entry = NSMenuItem(
+            title: Self.truncatedMenuText(L("profile.name"), limit: 36),
+            action: #selector(switchH3CProfileFromMenu(_:)), keyEquivalent: "")
+          entry.target = self
+          entry.representedObject = nil
+          entry.state = !openVPN.selected ? .on : .off
+          entry.isEnabled = !engine.active
+          profileMenu.addItem(entry)
+        } else {
+          for p in store.profiles {
+            let entry = NSMenuItem(
+              title: Self.truncatedMenuText(p.name, limit: 36),
+              action: #selector(switchH3CProfileFromMenu(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = p.id
+            entry.state = (!openVPN.selected && p.id == menuBridge.activeH3CProfileID) ? .on : .off
+            entry.isEnabled = !engine.active
+            profileMenu.addItem(entry)
+          }
+        }
+      case .openvpn:
+        let manualEntry = NSMenuItem(
+          title: Self.truncatedMenuText(openVPN.manualTitle, limit: 36),
+          action: #selector(switchOpenVPNProfileFromMenu(_:)), keyEquivalent: "")
+        manualEntry.target = self
+        manualEntry.representedObject = nil
+        manualEntry.state = (openVPN.selected && openVPN.useManual) ? .on : .off
+        manualEntry.isEnabled = !engine.active
+        profileMenu.addItem(manualEntry)
+        for item in openVPN.profiles {
+          let entry = NSMenuItem(
+            title: Self.truncatedMenuText(item.name, limit: 36),
+            action: #selector(switchOpenVPNProfileFromMenu(_:)), keyEquivalent: "")
+          entry.target = self
+          entry.representedObject = item.id
+          entry.state =
+            (openVPN.selected && !openVPN.useManual && openVPN.selectedProfileID == item.id)
+            ? .on : .off
+          entry.isEnabled = !engine.active
+          profileMenu.addItem(entry)
+        }
+      }
+    }
+    profileItem.submenu = profileMenu
+    menu.addItem(profileItem)
+
+    menu.addItem(.separator())
+
+    let settingsItem = NSMenuItem(
+      title: L("client.settings") + "…", action: #selector(showSettings),
+      keyEquivalent: includeQuit ? "," : "")
+    settingsItem.target = self
+    menu.addItem(settingsItem)
+
+    if includeQuit {
+      menu.addItem(
+        withTitle: L("menu.quit"), action: #selector(NSApplication.terminate(_:)),
+        keyEquivalent: "q")
+    }
+  }
+
   private func updateMenu() {
     let online = engine.online
     let active = engine.active
-    let title = (openVPN.selected ? "OpenVPN" : "H3C SSL") + " · " + engine.label
+    let title = statusTitle
     let symbol =
       online ? "checkmark.shield.fill" : (active ? "arrow.triangle.2.circlepath" : "lock.shield")
     let config = NSImage.SymbolConfiguration(pointSize: 17, weight: .regular)
@@ -366,12 +553,119 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       .withSymbolConfiguration(config)
     image?.isTemplate = true
     item.button?.image = image
+    item.button?.appearsDisabled = !active
     item.button?.toolTip = title
-    stateItem.title = title
-    stopItem.isEnabled = active && engine.state != "STOPPING"
   }
-  @objc private func systemWillSleep() { engine.handleWillSleep() }
-  @objc private func systemDidWake() { engine.handleDidWake() }
+
+  func menuNeedsUpdate(_ menu: NSMenu) {
+    guard menu === statusMenu else { return }
+    populateQuickMenu(menu, includeQuit: true, useColoredHeader: true)
+  }
+
+  func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+    let dockMenu = NSMenu()
+    populateQuickMenu(dockMenu, includeQuit: false, useColoredHeader: false)
+    return dockMenu
+  }
+
+  @objc private func quickConnect() {
+    menuBridge.connectFromMenu?()
+  }
+
+  @objc private func switchH3CProfileFromMenu(_ sender: NSMenuItem) {
+    let id = sender.representedObject as? UUID
+    menuBridge.selectH3CProfileFromMenu?(id)
+  }
+
+  @objc private func switchOpenVPNProfileFromMenu(_ sender: NSMenuItem) {
+    let id = sender.representedObject as? UUID
+    menuBridge.selectOpenVPNProfileFromMenu?(id)
+  }
+  private func adjustWindowHeight(to rawHeight: CGFloat) {
+    guard let window, !window.styleMask.contains(.fullScreen) else { return }
+    let targetHeight = round(min(max(rawHeight, 300), 680))
+    let currentContentHeight = window.contentRect(forFrameRect: window.frame).height
+    let userResized = lastAutoHeight > 0 && abs(currentContentHeight - lastAutoHeight) > 14
+    guard !userResized else { return }
+    guard abs(currentContentHeight - targetHeight) >= 2 else {
+      lastAutoHeight = targetHeight
+      return
+    }
+    var frame = window.frame
+    let targetFrame = window.frameRect(
+      forContentRect: NSRect(
+        x: 0, y: 0, width: window.contentRect(forFrameRect: frame).width, height: targetHeight))
+    frame.origin.y += frame.height - targetFrame.height
+    frame.size.height = targetFrame.height
+    if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+      frame.origin.y = max(visible.minY, min(frame.origin.y, visible.maxY - frame.height))
+    }
+    lastAutoHeight = targetHeight
+    window.setFrame(frame, display: true, animate: false)
+  }
+
+  private func syncAdvancedSettings() {
+    engine.reconnectOnNetworkChange = advanced.reconnectOnNetworkChange
+    engine.reconnectOnWake = advanced.reconnectOnWake
+  }
+
+  private func scheduleLifecycleReconnect() {
+    deferredReconnectTask?.cancel()
+    deferredReconnectTask = Task { [weak self] in
+      // Give macOS networking and any in-flight sleep disconnect a brief moment to settle.
+      try? await Task.sleep(nanoseconds: 1_000_000_000)
+      let deadline = Date().addingTimeInterval(10)
+      while !Task.isCancelled, let self,
+        (!self.engine.isNetworkSatisfied || self.engine.active), Date() < deadline
+      {
+        try? await Task.sleep(nanoseconds: 300_000_000)
+      }
+      guard !Task.isCancelled, let self, !self.engine.active else { return }
+      self.menuBridge.autoReconnectFromLifecycle?()
+    }
+  }
+
+  @objc private func systemWillSleep() {
+    deferredReconnectTask?.cancel()
+    deferredReconnectTask = nil
+    if advanced.disconnectOnSleep && engine.active {
+      pendingWakeReconnect = advanced.reconnectOnWake
+      engine.stop()
+    } else {
+      pendingWakeReconnect = false
+    }
+    engine.handleWillSleep()
+  }
+
+  @objc private func systemDidWake() {
+    engine.handleDidWake()
+    if pendingWakeReconnect {
+      pendingWakeReconnect = false
+      if advanced.reconnectOnWake {
+        scheduleLifecycleReconnect()
+      }
+    }
+  }
+
+  @objc private func sessionDidResignActive() {
+    deferredReconnectTask?.cancel()
+    deferredReconnectTask = nil
+    if advanced.disconnectOnUserSwitch && engine.active {
+      pendingUserSwitchReconnect = advanced.reconnectOnUserSwitch
+      engine.stop()
+    } else {
+      pendingUserSwitchReconnect = false
+    }
+  }
+
+  @objc private func sessionDidBecomeActive() {
+    if pendingUserSwitchReconnect {
+      pendingUserSwitchReconnect = false
+      if advanced.reconnectOnUserSwitch {
+        scheduleLifecycleReconnect()
+      }
+    }
+  }
   @objc private func screenDidLock() { engine.handleScreenLock(true) }
   @objc private func screenDidUnlock() { engine.handleScreenLock(false) }
   @objc private func showWindow() {
@@ -428,4 +722,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     return .terminateLater
   }
+}
+
+/// Renders the non-interactive menu bar status row with guaranteed green/gray text color
+/// (AppKit overrides custom foregroundColor in `attributedTitle` on disabled menu items).
+@MainActor
+private final class MenuStatusHeaderView: NSView {
+  private static let activeGreenColor = NSColor(name: nil) { appearance in
+    let match = appearance.bestMatch(from: [.darkAqua, .aqua])
+    return match == .darkAqua
+      ? NSColor(red: 0.25, green: 0.85, blue: 0.45, alpha: 1)
+      : NSColor(red: 0.05, green: 0.54, blue: 0.24, alpha: 1)
+  }
+
+  init(title: String, activeGreen: Bool) {
+    let label = NSTextField(labelWithString: title)
+    label.font =
+      activeGreen
+      ? NSFont.systemFont(ofSize: 13, weight: .medium)
+      : NSFont.menuFont(ofSize: 13)
+    label.textColor = activeGreen ? Self.activeGreenColor : .secondaryLabelColor
+    label.lineBreakMode = .byTruncatingTail
+    label.sizeToFit()
+    let horizontalInset: CGFloat = 14
+    let verticalInset: CGFloat = 3
+    let width = max(200, ceil(label.frame.width) + horizontalInset * 2)
+    let height = max(22, ceil(label.frame.height) + verticalInset * 2)
+    super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    autoresizingMask = [.width]
+    label.frame = NSRect(
+      x: horizontalInset,
+      y: floor((height - label.frame.height) / 2),
+      width: width - horizontalInset * 2,
+      height: label.frame.height)
+    label.autoresizingMask = [.width]
+    addSubview(label)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError() }
 }

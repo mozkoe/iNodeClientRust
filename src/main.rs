@@ -106,6 +106,13 @@ fn run() -> io::Result<()> {
                 Err(e) => return Err(e),
             }
         }
+        #[cfg(target_os = "macos")]
+        ("--service-version" | "__utun-daemon-version", 1) => {
+            println!(
+                "inode-helper {}",
+                inode_client_rust::device_helper::DAEMON_SERVICE_VERSION
+            );
+        }
         ("--version" | "-V", 1) => println!("inode-rs {}", env!("CARGO_PKG_VERSION")),
         ("--help" | "-h", 1) | (_, 0) => println!("{HELP}"),
         ("self-test", 1) => return self_test(),

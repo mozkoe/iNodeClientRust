@@ -20,6 +20,7 @@ private struct LicenseNotice: Identifiable {
 
     let credits = resource("OpenVPN-CREDITS.txt").components(separatedBy: .newlines)
     let sections = resource("OpenVPN-LICENSE.txt").components(separatedBy: "\n--- ")
+    let componentPrefixes = ["OpenVPN 3 Core ", "Asio ", "OpenSSL ", "LZ4 "]
     func component(_ id: ID, _ name: String, _ directory: String, _ license: String)
       -> LicenseNotice
     {
@@ -31,7 +32,14 @@ private struct LicenseNotice: Identifiable {
       let parts =
         files.filter { $0.hasPrefix("openvpn3/LICENSES/MPL-2.0.txt") }
         + files.filter { !$0.hasPrefix("openvpn3/LICENSES/MPL-2.0.txt") }
-      let authors = index.map { credits[$0...].prefix(2).joined(separator: "\n") } ?? ""
+      let authors: String = {
+        guard let start = index else { return "" }
+        let rest = credits[(start + 1)...]
+        let nextHeader = rest.firstIndex { line in
+          line.isEmpty || componentPrefixes.contains { line.hasPrefix($0) }
+        } ?? credits.endIndex
+        return credits[start..<nextHeader].joined(separator: "\n")
+      }()
       let content = parts.map { "--- " + $0 }.joined(separator: "\n")
       return LicenseNotice(
         id: id, component: title, license: license,
@@ -65,6 +73,10 @@ struct AboutView: View {
     let release = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
     return L("about.version", release ?? "—", build ?? "—")
+  }
+
+  private var serviceVersionText: String? {
+    Bundle.main.object(forInfoDictionaryKey: "VPNServiceVersion") as? String
   }
 
   private var buildTimeText: String {
@@ -103,6 +115,13 @@ struct AboutView: View {
             VStack(alignment: .leading, spacing: 5) {
               Text(verbatim: Self.appName).font(.title2.bold())
               Text(verbatim: version).foregroundStyle(.secondary).monospacedDigit()
+              if let serviceVersionText {
+                HStack(spacing: 6) {
+                  Text(L("about.serviceVersion")).foregroundStyle(.secondary)
+                  Text(verbatim: serviceVersionText).monospacedDigit().textSelection(.enabled)
+                }
+                .font(.callout)
+              }
               HStack(spacing: 6) {
                 Text(L("about.updatedAt")).foregroundStyle(.secondary)
                 Text(verbatim: buildTimeText).monospacedDigit().textSelection(.enabled)

@@ -44,6 +44,28 @@ if [ ! -d "$cache" ]; then
         d02b6e969838d102887af8f3956e2710472dae2a070b4d943f5c76d1885a5672
     source_tree lz4 lz4/lz4/tar.gz/36f36d0f3e59668936da3d2b3a48e85cd1613062 \
         b72b59238b072c7d74a0f041e268debdd7f7b1d9fd76ca3b104d8e33a52b2396
+    # Allow explicit opt-in disabling of server certificate verification (SSLConst::NO_VERIFY_PEER)
+    # while keeping TLS encryption active, matching H3C SSL's VERIFYSERVER=0 mode.
+    python3 - <<'PY'
+from pathlib import Path
+
+ovpncli = Path("openvpn3/client/ovpncli.hpp")
+src = ovpncli.read_text()
+needle = "    bool disableClientCert = false;\n"
+replacement = needle + "    bool disableServerCertVerify = false;\n"
+assert needle in src, "Expected disableClientCert in ovpncli.hpp"
+ovpncli.write_text(src.replace(needle, replacement, 1))
+
+cliopt = Path("openvpn3/openvpn/client/cliopt.hpp")
+src = cliopt.read_text()
+needle = "        cc->set_flags(SSLConst::LOG_VERIFY_STATUS);\n"
+replacement = (
+    "        cc->set_flags(SSLConst::LOG_VERIFY_STATUS\n"
+    "                      | (config.clientconf.disableServerCertVerify ? SSLConst::NO_VERIFY_PEER : 0));\n"
+)
+assert needle in src, "Expected set_flags in cliopt.hpp"
+cliopt.write_text(src.replace(needle, replacement, 1))
+PY
     # Never install or load a machine's OpenSSL configuration or modules.
     (
         cd openssl
@@ -63,7 +85,9 @@ xcrun libtool -static -o "$stage/libinode_ovpn.a" "$stage/adapter.o" ovpncli.o d
 cp openssl/libssl.a openssl/libcrypto.a "$stage/"
 cat > "$stage/CREDITS.txt" <<'CREDITS'
 OpenVPN 3 Core 3.11.9, Copyright OpenVPN Inc. Distributed under MPL-2.0.
-Unmodified source: https://github.com/OpenVPN/openvpn3/tree/268396ca6762d0fbc29f3a5fa619765c3a664fa1
+Upstream source: https://github.com/OpenVPN/openvpn3/tree/268396ca6762d0fbc29f3a5fa619765c3a664fa1
+Modifications (MPL-2.0): expose optional ConfigCommon::disableServerCertVerify -> SSLConst::NO_VERIFY_PEER in client/ovpncli.hpp and openvpn/client/cliopt.hpp.
+Modified build patch source: https://github.com/mozkoe/iNodeClientRust/blob/master/scripts/build-openvpn3
 Asio 1.24.0, Copyright Christopher M. Kohlhoff. Boost Software License 1.0.
 https://github.com/chriskohlhoff/asio/tree/asio-1-24-0
 OpenSSL 3.5.10, Copyright The OpenSSL Project Authors. Apache License 2.0.

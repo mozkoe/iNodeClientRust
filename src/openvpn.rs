@@ -15,13 +15,31 @@ use zeroize::{Zeroize, Zeroizing};
 // OpenVPN 3 ProfileParseLimits::MAX_PROFILE_SIZE applies to the decoded file,
 // independently of the larger framing limit for escaped JSON and credentials.
 const MAX_PROFILE_SIZE: usize = 256 * 1024;
+const MAX_PKCS12_B64_SIZE: usize = 180 * 1024;
+
+#[repr(C)]
+struct InodeOpenVPNOptions {
+    config: *const c_char,
+    username: *const c_char,
+    password: *const c_char,
+    private_key_password: *const c_char,
+    otp: *const c_char,
+    proto_override: *const c_char,
+    tls_cert_profile: *const c_char,
+    proxy_host: *const c_char,
+    proxy_port: *const c_char,
+    proxy_username: *const c_char,
+    proxy_password: *const c_char,
+    pkcs12_base64: *const c_char,
+    reconnect: c_int,
+    connect_timeout: c_int,
+    enable_legacy_algorithms: c_int,
+    disable_server_cert_verify: c_int,
+}
 
 unsafe extern "C" {
     fn inode_openvpn(
-        config: *const c_char,
-        user: *const c_char,
-        pass: *const c_char,
-        reconnect: c_int,
+        opts: *const InodeOpenVPNOptions,
         ctx: *mut c_void,
         event: extern "C" fn(*mut c_void, *const c_char),
         device: extern "C" fn(
@@ -34,18 +52,66 @@ unsafe extern "C" {
         stopped: extern "C" fn(*mut c_void) -> c_int,
         woken: extern "C" fn(*mut c_void) -> c_int,
     ) -> c_int;
-    fn inode_openvpn_eval(config: *const c_char) -> c_int;
+    fn inode_openvpn_eval(opts: *const InodeOpenVPNOptions) -> c_int;
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub config: String,
     pub username: String,
     pub password: String,
+    #[serde(default, rename = "privateKeyPassword")]
+    pub private_key_password: String,
+    #[serde(default)]
+    pub otp: String,
+    #[serde(default, rename = "protoOverride")]
+    pub proto_override: String,
+    #[serde(default, rename = "tlsCertProfile")]
+    pub tls_cert_profile: String,
+    #[serde(default, rename = "proxyHost")]
+    pub proxy_host: String,
+    #[serde(default, rename = "proxyPort")]
+    pub proxy_port: String,
+    #[serde(default, rename = "proxyUsername")]
+    pub proxy_username: String,
+    #[serde(default, rename = "proxyPassword")]
+    pub proxy_password: String,
+    #[serde(default, rename = "pkcs12Base64")]
+    pub pkcs12_base64: String,
     pub reconnect: bool,
+    #[serde(default, rename = "connectTimeout")]
+    pub connect_timeout: u16,
+    #[serde(default, rename = "enableLegacyAlgorithms")]
+    pub enable_legacy_algorithms: bool,
+    #[serde(default, rename = "disableServerCertVerify")]
+    pub disable_server_cert_verify: bool,
     #[serde(default, rename = "useDaemon")]
     pub use_daemon: bool,
+}
+
+impl Request {
+    pub fn with_config(config: String) -> Self {
+        Self {
+            config,
+            username: String::new(),
+            password: String::new(),
+            private_key_password: String::new(),
+            otp: String::new(),
+            proto_override: String::new(),
+            tls_cert_profile: String::new(),
+            proxy_host: String::new(),
+            proxy_port: String::new(),
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            pkcs12_base64: String::new(),
+            reconnect: false,
+            connect_timeout: 0,
+            enable_legacy_algorithms: false,
+            disable_server_cert_verify: false,
+            use_daemon: false,
+        }
+    }
 }
 
 impl Drop for Request {
@@ -53,6 +119,77 @@ impl Drop for Request {
         self.config.zeroize();
         self.username.zeroize();
         self.password.zeroize();
+        self.private_key_password.zeroize();
+        self.otp.zeroize();
+        self.proxy_username.zeroize();
+        self.proxy_password.zeroize();
+        self.pkcs12_base64.zeroize();
+    }
+}
+
+struct PreparedOptions {
+    config: Zeroizing<Vec<u8>>,
+    username: Zeroizing<Vec<u8>>,
+    password: Zeroizing<Vec<u8>>,
+    private_key_password: Zeroizing<Vec<u8>>,
+    otp: Zeroizing<Vec<u8>>,
+    proto_override: Zeroizing<Vec<u8>>,
+    tls_cert_profile: Zeroizing<Vec<u8>>,
+    proxy_host: Zeroizing<Vec<u8>>,
+    proxy_port: Zeroizing<Vec<u8>>,
+    proxy_username: Zeroizing<Vec<u8>>,
+    proxy_password: Zeroizing<Vec<u8>>,
+    pkcs12_base64: Zeroizing<Vec<u8>>,
+    reconnect: c_int,
+    connect_timeout: c_int,
+    enable_legacy_algorithms: c_int,
+    disable_server_cert_verify: c_int,
+}
+
+impl PreparedOptions {
+    fn from_request(request: &Request) -> io::Result<Self> {
+        if request.connect_timeout != 0 && !(5..=300).contains(&request.connect_timeout) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            config: string(&request.config, MAX_PROFILE_SIZE)?,
+            username: string(&request.username, 4096)?,
+            password: string(&request.password, 4096)?,
+            private_key_password: string(&request.private_key_password, 4096)?,
+            otp: string(&request.otp, 256)?,
+            proto_override: string(&request.proto_override, 16)?,
+            tls_cert_profile: string(&request.tls_cert_profile, 32)?,
+            proxy_host: string(&request.proxy_host, 256)?,
+            proxy_port: string(&request.proxy_port, 8)?,
+            proxy_username: string(&request.proxy_username, 1024)?,
+            proxy_password: string(&request.proxy_password, 4096)?,
+            pkcs12_base64: string(&request.pkcs12_base64, MAX_PKCS12_B64_SIZE)?,
+            reconnect: request.reconnect.into(),
+            connect_timeout: c_int::from(request.connect_timeout),
+            enable_legacy_algorithms: request.enable_legacy_algorithms.into(),
+            disable_server_cert_verify: request.disable_server_cert_verify.into(),
+        })
+    }
+
+    fn as_ffi(&self) -> InodeOpenVPNOptions {
+        InodeOpenVPNOptions {
+            config: self.config.as_ptr().cast(),
+            username: self.username.as_ptr().cast(),
+            password: self.password.as_ptr().cast(),
+            private_key_password: self.private_key_password.as_ptr().cast(),
+            otp: self.otp.as_ptr().cast(),
+            proto_override: self.proto_override.as_ptr().cast(),
+            tls_cert_profile: self.tls_cert_profile.as_ptr().cast(),
+            proxy_host: self.proxy_host.as_ptr().cast(),
+            proxy_port: self.proxy_port.as_ptr().cast(),
+            proxy_username: self.proxy_username.as_ptr().cast(),
+            proxy_password: self.proxy_password.as_ptr().cast(),
+            pkcs12_base64: self.pkcs12_base64.as_ptr().cast(),
+            reconnect: self.reconnect,
+            connect_timeout: self.connect_timeout,
+            enable_legacy_algorithms: self.enable_legacy_algorithms,
+            disable_server_cert_verify: self.disable_server_cert_verify,
+        }
     }
 }
 
@@ -124,9 +261,8 @@ impl Session<'_> {
             "ONLINE" if !self.configured => return self.emit("DEVICE"),
             "RECONNECTING" => self.configured = false,
             "CONNECTING" | "AUTHENTICATING" | "CONFIGURING" | "ONLINE" | "CLOSING" => {}
-            "AUTH" | "TRUST" | "NETWORK" | "UNSUPPORTED" | "DEVICE" | "ROUTE_CONFLICT" | "LOST" => {
-                self.failed = true
-            }
+            "AUTH" | "KEY_PASS" | "CHALLENGE" | "TRUST" | "NETWORK" | "UNSUPPORTED" | "DEVICE"
+            | "ROUTE_CONFLICT" | "LOST" => self.failed = true,
             _ => return,
         }
         (self.callback)(event)
@@ -204,13 +340,13 @@ extern "C" fn device(
     }
 }
 
-fn checked_config(value: &str) -> io::Result<Zeroizing<Vec<u8>>> {
-    let config = string(value, MAX_PROFILE_SIZE)?;
-    // SAFETY: config is a live, NUL-terminated copy. No network is used by eval.
-    if unsafe { inode_openvpn_eval(config.as_ptr().cast()) } != 0 {
+fn eval_options(prepared: &PreparedOptions) -> io::Result<()> {
+    let ffi = prepared.as_ffi();
+    // SAFETY: every pointer in ffi borrows live, NUL-terminated bytes in prepared.
+    if unsafe { inode_openvpn_eval(&ffi) } != 0 {
         return Err(invalid());
     }
-    Ok(config)
+    Ok(())
 }
 
 pub fn connect(
@@ -235,10 +371,7 @@ fn connect_with_wake(
     open: impl FnMut(&TunnelConfig, IpAddr, &AtomicBool) -> io::Result<OwnedFd> + Send,
     callback: impl FnMut(&str) + Send,
 ) -> io::Result<()> {
-    let config = checked_config(&request.config)?;
-    let user = string(&request.username, 4096)?;
-    let pass = string(&request.password, 4096)?;
-    let retry = request.reconnect.into();
+    let prepared = PreparedOptions::from_request(&request)?;
     drop(request);
     let context = Context {
         stop,
@@ -250,22 +383,12 @@ fn connect_with_wake(
             failed: false,
         }),
     };
+    let ffi = prepared.as_ffi();
     let ctx = std::ptr::from_ref(&context).cast_mut().cast();
-    // SAFETY: all strings are terminated, context outlives the blocking call,
-    // and each descriptor is handed over to exactly one native owner.
-    let result = unsafe {
-        inode_openvpn(
-            config.as_ptr().cast(),
-            user.as_ptr().cast(),
-            pass.as_ptr().cast(),
-            retry,
-            ctx,
-            event,
-            device,
-            stopped,
-            woken,
-        )
-    };
+    // SAFETY: all strings are NUL-terminated in prepared, context outlives the blocking
+    // call, and each descriptor is handed over to exactly one native owner.
+    let result = unsafe { inode_openvpn(&ffi, ctx, event, device, stopped, woken) };
+    drop(prepared);
     let mut state = context.session.lock().map_err(|_| invalid())?;
     if !context.stop.load(Ordering::Relaxed) && !state.failed {
         state.emit("LOST");
@@ -292,10 +415,22 @@ pub fn run(check_only: bool) -> io::Result<()> {
     let request: Request = serde_json::from_slice(&data).map_err(|_| invalid())?;
     drop(data);
     if check_only {
-        if !request.username.is_empty() || !request.password.is_empty() {
+        if !request.username.is_empty()
+            || !request.password.is_empty()
+            || !request.private_key_password.is_empty()
+            || !request.otp.is_empty()
+            || !request.proxy_password.is_empty()
+        {
             return Err(invalid());
         }
-        if let Err(error) = checked_config(&request.config) {
+        let prepared = match PreparedOptions::from_request(&request) {
+            Ok(p) => p,
+            Err(error) => {
+                emit("UNSUPPORTED");
+                return Err(error);
+            }
+        };
+        if let Err(error) = eval_options(&prepared) {
             emit("UNSUPPORTED");
             return Err(error);
         }
@@ -361,7 +496,22 @@ mod tests {
         let mut value = "é".repeat(128 * 1024);
         assert!(string(&value, MAX_PROFILE_SIZE).is_ok());
         value.push('\n');
-        assert!(checked_config(&value).is_err());
+        let req = Request::with_config(value);
+        assert!(PreparedOptions::from_request(&req).is_err());
+    }
+
+    #[test]
+    fn options_validate_timeout_and_directives() {
+        let mut req = Request::with_config(
+            "client\ndev tun\nremote 127.0.0.1 1194\n<ca>\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n</ca>\nauth-user-pass\n"
+                .to_owned(),
+        );
+        req.connect_timeout = 3;
+        assert!(PreparedOptions::from_request(&req).is_err());
+        req.connect_timeout = 301;
+        assert!(PreparedOptions::from_request(&req).is_err());
+        req.connect_timeout = 30;
+        assert!(PreparedOptions::from_request(&req).is_ok());
     }
 
     #[test]

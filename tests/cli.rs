@@ -22,6 +22,18 @@ fn help_lists_only_standalone_commands() {
         String::from_utf8_lossy(&version.stdout).trim(),
         concat!("inode-rs ", env!("CARGO_PKG_VERSION"))
     );
+    #[cfg(target_os = "macos")]
+    {
+        let service_version = client().arg("--service-version").output().unwrap();
+        assert!(service_version.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&service_version.stdout).trim(),
+            format!(
+                "inode-helper {}",
+                inode_client_rust::device_helper::DAEMON_SERVICE_VERSION
+            )
+        );
+    }
 }
 
 #[test]

@@ -27,7 +27,7 @@ mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Resources"
 swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 -parse-as-library -warnings-as-errors \
   macos/Application.swift macos/ClientView.swift macos/SettingsView.swift macos/AboutView.swift \
   macos/AppUpdater.swift macos/Localization.swift macos/Engine.swift macos/TunnelAuthorization.swift \
-  macos/CertificateReview.swift macos/ConnectionLog.swift \
+  macos/AdvancedSettings.swift macos/CertificateReview.swift macos/ConnectionLog.swift \
   macos/CopyMessageButton.swift macos/PasswordInput.swift macos/Profiles.swift macos/LocalConfig.swift \
   macos/OpenVPN.swift macos/ManualOpenVPN.swift macos/OVPNProfile.swift -o "$contents/MacOS/iNodeClientRust"
 cp "target/$target/release/inode-rs" "$contents/Helpers/inode-rs"
@@ -59,19 +59,22 @@ sign_item() {
 sign_item --identifier io.github.mozkoe.inode.engine "$contents/Helpers/inode-rs"
 hash=$(codesign -dvvv "$contents/Helpers/inode-rs" 2>&1 | awk -F= '/^CDHash=/ {print $2; exit}')
 [ "${#hash}" -eq 40 ] || exit 1
+service_version=$("$contents/Helpers/inode-rs" --service-version | awk '$1 == "inode-helper" { print $2; exit }')
+[ -n "$service_version" ] || exit 1
 build_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>VPNEngineCDHash</key><string>$hash</string>
+<key>VPNServiceVersion</key><string>$service_version</string>
 <key>VPNBuildDate</key><string>$build_date</string>
 <key>VPNRepositoryURL</key><string>https://github.com/mozkoe/iNodeClientRust</string>
 <key>CFBundleExecutable</key><string>iNodeClientRust</string>
 <key>CFBundleName</key><string>iNodeClientRust</string>
 <key>CFBundleIdentifier</key><string>io.github.mozkoe.iNodeClientRust</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
-<key>CFBundleVersion</key><string>21100</string>
+<key>CFBundleVersion</key><string>30000</string>
 <key>CFBundleIconFile</key><string>VPN</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
@@ -85,7 +88,7 @@ plutil -lint "$contents/Info.plist"
 sign_item "$app"
 codesign --verify --deep --strict "$app"
 if [ "$sign_identity" = "-" ]; then
-    echo "Signed with ad-hoc identity (run ./scripts/setup-local-signing once to keep Keychain access across rebuilds)."
+    echo "Signed with ad-hoc identity (run ./scripts/setup-local-signing once to preserve Keychain and background service authorization across updates)."
 elif [ "$sign_identity" = "$LOCAL_SIGNING_IDENTITY" ]; then
     echo "Signed with local identity: $sign_identity (for builds shared with other Macs, set INODE_CODESIGN_IDENTITY=- or a Developer ID)."
 else

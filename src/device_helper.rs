@@ -45,6 +45,9 @@ pub const DAEMON_LABEL: &str = "io.github.mozkoe.inode.helper";
 pub const DAEMON_BINARY: &str = "/Library/PrivilegedHelperTools/io.github.mozkoe.inode.helper";
 pub const DAEMON_PLIST: &str = "/Library/LaunchDaemons/io.github.mozkoe.inode.helper.plist";
 pub const DAEMON_SOCKET: &str = "/private/var/run/io.github.mozkoe.inode.helper.sock";
+/// Independent version for the privileged background tunnel service.
+/// Decoupled from `CARGO_PKG_VERSION` so service updates are tracked explicitly.
+pub const DAEMON_SERVICE_VERSION: &str = "1.0.0";
 const LAUNCHD_SOCKET_KEY: &CStr = c"Listeners";
 
 // Serialize concurrent utun creation and route conflict checks across daemon workers.
@@ -259,6 +262,12 @@ unsafe extern "C" {
         flags: u32,
         info: *mut CFDictionaryRef,
     ) -> i32;
+    fn SecCodeCopyDesignatedRequirement(
+        code: CFTypeRef,
+        flags: u32,
+        requirement: *mut CFTypeRef,
+    ) -> i32;
+    fn SecRequirementCopyString(requirement: CFTypeRef, flags: u32, text: *mut CFStringRef) -> i32;
 }
 
 unsafe extern "C" {
@@ -286,19 +295,89 @@ fn signing_cdhash(code_ref: CFTypeRef) -> io::Result<String> {
     Ok(digest.bytes().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn identity_with_hash() -> io::Result<(String, String, SecRequirement)> {
+fn designated_requirement_string(code_ref: CFTypeRef) -> Option<String> {
+    let mut req_raw: CFTypeRef = std::ptr::null();
+    // SAFETY: `code_ref` is a live SecCode/SecStaticCode reference and `req_raw` is a writable out-pointer.
+    if unsafe { SecCodeCopyDesignatedRequirement(code_ref, 0, &mut req_raw) } != 0
+        || req_raw.is_null()
+    {
+        return None;
+    }
+    // SAFETY: Copy API returns a retained CFType that we release on drop.
+    let req = unsafe { CFType::wrap_under_create_rule(req_raw) };
+    let mut text_raw: CFStringRef = std::ptr::null();
+    // SAFETY: `req` is a valid SecRequirementRef and `text_raw` is a writable out-pointer.
+    if unsafe { SecRequirementCopyString(req.as_CFTypeRef(), 0, &mut text_raw) } != 0
+        || text_raw.is_null()
+    {
+        return None;
+    }
+    // SAFETY: Copy API returns a retained CFStringRef.
+    let text = unsafe { CFString::wrap_under_create_rule(text_raw) };
+    Some(text.to_string())
+}
+
+/// Returns true only when a designated requirement pins our exact signing
+/// identifier together with a cryptographic certificate (Developer ID or local
+/// trusted code-signing certificate), never ad-hoc CDHash or permissive `or`.
+fn is_certificate_backed_requirement(req: &str) -> bool {
+    let expected_id = format!("identifier \"{ENGINE_SIGNING_IDENTIFIER}\"");
+    req.contains(&expected_id)
+        && req.contains("certificate ")
+        && !req.contains("cdhash")
+        && !req.contains(" or ")
+        && !req.contains('\n')
+        && !req.contains('\r')
+}
+
+struct PeerIdentity {
+    cdhash: String,
+    cdhash_requirement_text: String,
+    cdhash_requirement: SecRequirement,
+    daemon_requirement_text: String,
+    daemon_requirement: SecRequirement,
+    certificate_signed: bool,
+}
+
+fn peer_identity() -> io::Result<PeerIdentity> {
     let code = SecCode::for_self(Flags::NONE).map_err(|_| denied())?;
-    let hash = signing_cdhash(code.as_CFTypeRef())?;
-    let text = format!("cdhash H\"{hash}\"");
-    let requirement = text.parse().map_err(|_| denied())?;
-    code.check_validity(Flags::NONE, &requirement)
+    let cdhash = signing_cdhash(code.as_CFTypeRef())?;
+    let cdhash_requirement_text = format!("cdhash H\"{cdhash}\"");
+    let cdhash_requirement: SecRequirement =
+        cdhash_requirement_text.parse().map_err(|_| denied())?;
+    code.check_validity(Flags::NONE, &cdhash_requirement)
         .map_err(|_| denied())?;
-    Ok((hash, text, requirement))
+
+    if let Some(designated) = designated_requirement_string(code.as_CFTypeRef())
+        && is_certificate_backed_requirement(&designated)
+        && let Ok(parsed) = designated.parse::<SecRequirement>()
+        && code.check_validity(Flags::STRICT_VALIDATE, &parsed).is_ok()
+    {
+        return Ok(PeerIdentity {
+            cdhash,
+            cdhash_requirement_text,
+            cdhash_requirement,
+            daemon_requirement_text: designated,
+            daemon_requirement: parsed,
+            certificate_signed: true,
+        });
+    }
+
+    let daemon_requirement: SecRequirement =
+        cdhash_requirement_text.parse().map_err(|_| denied())?;
+    Ok(PeerIdentity {
+        cdhash,
+        cdhash_requirement_text: cdhash_requirement_text.clone(),
+        cdhash_requirement,
+        daemon_requirement_text: cdhash_requirement_text,
+        daemon_requirement,
+        certificate_signed: false,
+    })
 }
 
 fn identity() -> io::Result<(String, SecRequirement)> {
-    let (_, text, requirement) = identity_with_hash()?;
-    Ok((text, requirement))
+    let id = peer_identity()?;
+    Ok((id.cdhash_requirement_text, id.cdhash_requirement))
 }
 
 fn verify_peer(
@@ -345,16 +424,36 @@ fn verify_static_binary(path: &Path, owner_uid: u32, requirement: &SecRequiremen
         .is_ok()
 }
 
-fn daemon_status_at(
-    plist: &Path,
-    binary: &Path,
-    socket: &Path,
+#[derive(Clone, Copy)]
+struct DaemonPaths<'a> {
+    plist: &'a Path,
+    binary: &'a Path,
+    socket: &'a Path,
+}
+
+impl DaemonPaths<'static> {
+    fn system() -> Self {
+        Self {
+            plist: Path::new(DAEMON_PLIST),
+            binary: Path::new(DAEMON_BINARY),
+            socket: Path::new(DAEMON_SOCKET),
+        }
+    }
+}
+
+fn daemon_status_at_with_version_check<F>(
+    paths: DaemonPaths<'_>,
     owner_uid: u32,
     requirement: &SecRequirement,
-) -> DaemonStatus {
-    let plist_meta = fs::symlink_metadata(plist);
-    let bin_meta = fs::symlink_metadata(binary);
-    let sock_meta = fs::symlink_metadata(socket);
+    require_version_match: bool,
+    query_version: F,
+) -> DaemonStatus
+where
+    F: FnOnce(&Path) -> Option<String>,
+{
+    let plist_meta = fs::symlink_metadata(paths.plist);
+    let bin_meta = fs::symlink_metadata(paths.binary);
+    let sock_meta = fs::symlink_metadata(paths.socket);
     let missing =
         |res: &io::Result<fs::Metadata>| matches!(res, Err(e) if e.kind() == ErrorKind::NotFound);
     if missing(&plist_meta) && missing(&bin_meta) && missing(&sock_meta) {
@@ -364,7 +463,7 @@ fn daemon_status_at(
         return DaemonStatus::NeedsUpdate;
     };
     if !is_owned_regular_file(&plist_meta, owner_uid)
-        || fs::read(plist).ok().as_deref() != Some(DAEMON_PLIST_CONTENT.as_bytes())
+        || fs::read(paths.plist).ok().as_deref() != Some(DAEMON_PLIST_CONTENT.as_bytes())
     {
         return DaemonStatus::NeedsUpdate;
     }
@@ -375,14 +474,34 @@ fn daemon_status_at(
     {
         return DaemonStatus::NeedsUpdate;
     }
-    if !verify_static_binary(binary, owner_uid, requirement) {
+    if !verify_static_binary(paths.binary, owner_uid, requirement) {
+        return DaemonStatus::NeedsUpdate;
+    }
+    if require_version_match
+        && query_version(paths.binary).as_deref() != Some(DAEMON_SERVICE_VERSION)
+    {
         return DaemonStatus::NeedsUpdate;
     }
     DaemonStatus::Installed
 }
 
-fn parse_engine_version(output: &str) -> Option<String> {
-    let version = output.trim().strip_prefix("inode-rs ")?.trim();
+fn daemon_status_at(
+    paths: DaemonPaths<'_>,
+    owner_uid: u32,
+    requirement: &SecRequirement,
+    require_version_match: bool,
+) -> DaemonStatus {
+    daemon_status_at_with_version_check(
+        paths,
+        owner_uid,
+        requirement,
+        require_version_match,
+        query_installed_service_version,
+    )
+}
+
+fn parse_version_with_prefix(output: &str, prefix: &str) -> Option<String> {
+    let version = output.trim().strip_prefix(prefix)?.trim();
     if version.is_empty()
         || version.len() > 32
         || !version
@@ -394,8 +513,61 @@ fn parse_engine_version(output: &str) -> Option<String> {
     Some(version.to_owned())
 }
 
+fn parse_service_version(output: &str) -> Option<String> {
+    parse_version_with_prefix(output, "inode-helper ")
+}
+
+fn parse_engine_version(output: &str) -> Option<String> {
+    parse_version_with_prefix(output, "inode-rs ")
+}
+
 fn short_hash(hash: &str) -> String {
     hash.chars().take(8).collect()
+}
+
+fn query_binary_output(path: &Path, arg: &str) -> Option<String> {
+    let mut child = Command::new(path)
+        .env_clear()
+        .current_dir("/")
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(64).read_to_end(&mut buf);
+                }
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) if start.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn query_installed_service_version(path: &Path) -> Option<String> {
+    // Prefer the independent daemon service version; fall back to `--version` for
+    // helpers installed by earlier app versions (<= 0.2.11).
+    query_binary_output(path, "--service-version")
+        .and_then(|out| parse_service_version(&out))
+        .or_else(|| {
+            query_binary_output(path, "--version").and_then(|out| parse_engine_version(&out))
+        })
 }
 
 fn inspect_static_binary(
@@ -414,61 +586,38 @@ fn inspect_static_binary(
     code.check_validity(Flags::STRICT_VALIDATE, &requirement)
         .ok()?;
     let hash = short_hash(&signing_cdhash(code.as_CFTypeRef()).ok()?);
-    let mut child = Command::new(path)
-        .env_clear()
-        .current_dir("/")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let start = Instant::now();
-    let version = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    break None;
-                }
-                let mut buf = Vec::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout.take(64).read_to_end(&mut buf);
-                }
-                break parse_engine_version(&String::from_utf8_lossy(&buf));
-            }
-            Ok(None) if start.elapsed() < Duration::from_secs(2) => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
+    let version = query_installed_service_version(path);
     Some((version, hash))
 }
 
 fn daemon_status_info_at(
-    plist: &Path,
-    binary: &Path,
-    socket: &Path,
+    paths: DaemonPaths<'_>,
     owner_uid: u32,
     self_hash: &str,
     requirement: &SecRequirement,
+    require_version_match: bool,
     expected_identifier: Option<&str>,
 ) -> DaemonStatusInfo {
-    let status = daemon_status_at(plist, binary, socket, owner_uid, requirement);
-    let target_version = env!("CARGO_PKG_VERSION").to_owned();
+    let status = daemon_status_at(paths, owner_uid, requirement, require_version_match);
+    let target_version = DAEMON_SERVICE_VERSION.to_owned();
     let target_hash = short_hash(self_hash);
     match status {
-        DaemonStatus::Installed => DaemonStatusInfo {
-            status,
-            installed_version: Some(target_version.clone()),
-            target_version,
-            installed_hash: Some(target_hash.clone()),
-            target_hash,
-        },
+        DaemonStatus::Installed => {
+            let installed_hash = if require_version_match {
+                inspect_static_binary(paths.binary, owner_uid, expected_identifier)
+                    .map(|(_, hash)| hash)
+                    .unwrap_or_else(|| target_hash.clone())
+            } else {
+                target_hash.clone()
+            };
+            DaemonStatusInfo {
+                status,
+                installed_version: Some(target_version.clone()),
+                target_version,
+                installed_hash: Some(installed_hash),
+                target_hash,
+            }
+        }
         DaemonStatus::NotInstalled => DaemonStatusInfo {
             status,
             installed_version: None,
@@ -478,7 +627,7 @@ fn daemon_status_info_at(
         },
         DaemonStatus::NeedsUpdate => {
             let (installed_version, installed_hash) =
-                match inspect_static_binary(binary, owner_uid, expected_identifier) {
+                match inspect_static_binary(paths.binary, owner_uid, expected_identifier) {
                     Some((version, hash)) => (version, Some(hash)),
                     None => (None, None),
                 };
@@ -495,26 +644,24 @@ fn daemon_status_info_at(
 
 /// Inspect the installed LaunchDaemon status without requesting privileges.
 pub fn daemon_status() -> io::Result<DaemonStatus> {
-    let (_, requirement) = identity()?;
+    let id = peer_identity()?;
     Ok(daemon_status_at(
-        Path::new(DAEMON_PLIST),
-        Path::new(DAEMON_BINARY),
-        Path::new(DAEMON_SOCKET),
+        DaemonPaths::system(),
         0,
-        &requirement,
+        &id.daemon_requirement,
+        id.certificate_signed,
     ))
 }
 
 /// Inspect LaunchDaemon status together with installed and target service versions.
 pub fn daemon_status_info() -> io::Result<DaemonStatusInfo> {
-    let (hash, _, requirement) = identity_with_hash()?;
+    let id = peer_identity()?;
     Ok(daemon_status_info_at(
-        Path::new(DAEMON_PLIST),
-        Path::new(DAEMON_BINARY),
-        Path::new(DAEMON_SOCKET),
+        DaemonPaths::system(),
         0,
-        &hash,
-        &requirement,
+        &id.cdhash,
+        &id.daemon_requirement,
+        id.certificate_signed,
         Some(ENGINE_SIGNING_IDENTIFIER),
     ))
 }
@@ -630,6 +777,7 @@ fn write_gateway(stream: &mut UnixStream, gateway: IpAddr, stop: &AtomicBool) ->
 fn connect_daemon_socket(
     socket_path: &Path,
     expected_uid: u32,
+    server_requirement: Option<&SecRequirement>,
     gateway: Option<IpAddr>,
     stop: &AtomicBool,
 ) -> io::Result<UnixStream> {
@@ -650,7 +798,9 @@ fn connect_daemon_socket(
             Err(e) => return Err(e),
         }
     };
-    if getsockopt(&stream, sockopt::LocalPeerCred)?.uid() != expected_uid {
+    if let Some(requirement) = server_requirement {
+        verify_peer(&stream, expected_uid, None, requirement)?;
+    } else if getsockopt(&stream, sockopt::LocalPeerCred)?.uid() != expected_uid {
         return Err(denied());
     }
     stream.set_nonblocking(false)?;
@@ -671,7 +821,7 @@ pub fn install_daemon() -> io::Result<()> {
 fn install_daemon_cancellable(stop: &AtomicBool) -> io::Result<()> {
     ensure_unprivileged()?;
     let exe = bundled_engine_path()?;
-    let (text, requirement) = identity()?;
+    let id = peer_identity()?;
     check_stop(stop)?;
     let child = Authorization(
         Command::new("/usr/bin/osascript")
@@ -679,25 +829,26 @@ fn install_daemon_cancellable(stop: &AtomicBool) -> io::Result<()> {
             .current_dir("/")
             .args(["-e", INSTALL_DAEMON])
             .arg(exe)
-            .arg(format!("={text}"))
+            .arg(format!("={}", id.cdhash_requirement_text))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?,
     );
     wait_authorization(child, stop)?;
-    if daemon_status_at(
-        Path::new(DAEMON_PLIST),
-        Path::new(DAEMON_BINARY),
-        Path::new(DAEMON_SOCKET),
-        0,
-        &requirement,
-    ) != DaemonStatus::Installed
+    if daemon_status_at(DaemonPaths::system(), 0, &id.cdhash_requirement, false)
+        != DaemonStatus::Installed
     {
         return Err(denied());
     }
-    // Confirm the newly bootstrapped LaunchDaemon accepts our exact CDHash.
-    let _ = connect_daemon_socket(Path::new(DAEMON_SOCKET), 0, None, stop)?;
+    // Confirm the newly bootstrapped LaunchDaemon accepts our exact binary identity.
+    let _ = connect_daemon_socket(
+        Path::new(DAEMON_SOCKET),
+        0,
+        Some(&id.cdhash_requirement),
+        None,
+        stop,
+    )?;
     Ok(())
 }
 
@@ -817,10 +968,23 @@ impl Channel {
     }
 
     fn connect_existing_daemon(gateway: IpAddr, stop: &AtomicBool) -> io::Result<Self> {
-        if daemon_status()? != DaemonStatus::Installed {
+        let id = peer_identity()?;
+        if daemon_status_at(
+            DaemonPaths::system(),
+            0,
+            &id.daemon_requirement,
+            id.certificate_signed,
+        ) != DaemonStatus::Installed
+        {
             return Err(denied());
         }
-        let stream = connect_daemon_socket(Path::new(DAEMON_SOCKET), 0, Some(gateway), stop)?;
+        let stream = connect_daemon_socket(
+            Path::new(DAEMON_SOCKET),
+            0,
+            Some(&id.daemon_requirement),
+            Some(gateway),
+            stop,
+        )?;
         Ok(Self {
             stream,
             gateway,
@@ -1222,12 +1386,14 @@ fn serve_listener(
 }
 
 /// Entry point for the socket-activated LaunchDaemon (`__utun-daemon`).
-/// Only runs as root under launchd and only serves clients matching our exact CDHash.
+/// Only runs as root under launchd and only serves clients matching our
+/// verified certificate designated requirement (or exact CDHash when ad-hoc).
 pub fn serve_daemon() -> io::Result<()> {
     if !Uid::effective().is_root() {
         return Err(denied());
     }
-    let (requirement_text, _) = identity()?;
+    let id = peer_identity()?;
+    let requirement_text = id.daemon_requirement_text;
     let mut raw_fds: *mut libc::c_int = std::ptr::null_mut();
     let mut count: libc::size_t = 0;
     // SAFETY: LAUNCHD_SOCKET_KEY is NUL-terminated; raw_fds and count are valid out-pointers.
@@ -1367,15 +1533,42 @@ mod tests {
 
     #[test]
     fn daemon_status_checks_presence_contents_permissions_socket_and_signature() {
+        assert!(is_certificate_backed_requirement(
+            "identifier \"io.github.mozkoe.inode.engine\" and certificate root = H\"0123456789abcdef0123456789abcdef01234567\""
+        ));
+        assert!(is_certificate_backed_requirement(
+            "identifier \"io.github.mozkoe.inode.engine\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123\""
+        ));
+        assert!(!is_certificate_backed_requirement(
+            "cdhash H\"0123456789abcdef\""
+        ));
+        assert!(!is_certificate_backed_requirement(
+            "identifier \"io.github.mozkoe.inode.engine\" and cdhash H\"0123456789abcdef\""
+        ));
+        assert!(!is_certificate_backed_requirement(
+            "identifier \"io.github.mozkoe.inode.engine\""
+        ));
+        assert!(!is_certificate_backed_requirement(
+            "identifier \"other.app\" and certificate root = H\"0123456789abcdef\""
+        ));
+        assert!(!is_certificate_backed_requirement(
+            "identifier \"io.github.mozkoe.inode.engine\" and certificate root = H\"0123\" or always"
+        ));
+
         let dir = mkdtemp("/private/tmp/inode-status.XXXXXXXX").unwrap();
         let plist = dir.join("helper.plist");
         let binary = dir.join("helper");
         let socket = dir.join("helper.sock");
+        let paths = DaemonPaths {
+            plist: &plist,
+            binary: &binary,
+            socket: &socket,
+        };
         let (_, requirement) = identity().unwrap();
         let uid = Uid::effective().as_raw();
 
         assert_eq!(
-            daemon_status_at(&plist, &binary, &socket, uid, &requirement),
+            daemon_status_at(paths, uid, &requirement, false),
             DaemonStatus::NotInstalled
         );
 
@@ -1384,38 +1577,53 @@ mod tests {
         fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            daemon_status_at(&plist, &binary, &socket, uid, &requirement),
+            daemon_status_at(paths, uid, &requirement, false),
             DaemonStatus::NeedsUpdate
         );
 
         let listener = UnixListener::bind(&socket).unwrap();
         assert_eq!(
-            daemon_status_at(&plist, &binary, &socket, uid, &requirement),
+            daemon_status_at(paths, uid, &requirement, false),
             DaemonStatus::Installed
+        );
+
+        // Certificate-signed update path: matching service version stays Installed;
+        // mismatched service version triggers NeedsUpdate.
+        assert_eq!(
+            daemon_status_at_with_version_check(paths, uid, &requirement, true, |_| Some(
+                DAEMON_SERVICE_VERSION.to_owned()
+            ),),
+            DaemonStatus::Installed
+        );
+        assert_eq!(
+            daemon_status_at_with_version_check(paths, uid, &requirement, true, |_| Some(
+                "0.2.11".to_owned()
+            ),),
+            DaemonStatus::NeedsUpdate
         );
 
         // Modified plist contents must trigger NeedsUpdate.
         fs::write(&plist, b"<plist/>").unwrap();
         assert_eq!(
-            daemon_status_at(&plist, &binary, &socket, uid, &requirement),
+            daemon_status_at(paths, uid, &requirement, false),
             DaemonStatus::NeedsUpdate
         );
         fs::write(&plist, DAEMON_PLIST_CONTENT).unwrap();
 
         // Wrong owner, group-writable permissions, or mismatched signature must fail closed.
         assert_eq!(
-            daemon_status_at(&plist, &binary, &socket, uid ^ 1, &requirement),
+            daemon_status_at(paths, uid ^ 1, &requirement, false),
             DaemonStatus::NeedsUpdate
         );
         fs::set_permissions(&plist, fs::Permissions::from_mode(0o664)).unwrap();
         assert_eq!(
-            daemon_status_at(&plist, &binary, &socket, uid, &requirement),
+            daemon_status_at(paths, uid, &requirement, false),
             DaemonStatus::NeedsUpdate
         );
         fs::set_permissions(&plist, fs::Permissions::from_mode(0o644)).unwrap();
         let other: SecRequirement = r#"identifier "not.the.engine""#.parse().unwrap();
         assert_eq!(
-            daemon_status_at(&plist, &binary, &socket, uid, &other),
+            daemon_status_at(paths, uid, &other, false),
             DaemonStatus::NeedsUpdate
         );
 
@@ -1425,6 +1633,14 @@ mod tests {
 
     #[test]
     fn daemon_status_info_parses_versions_and_formats_report() {
+        assert_ne!(DAEMON_SERVICE_VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            parse_service_version("inode-helper 1.0.0\n").as_deref(),
+            Some("1.0.0")
+        );
+        assert_eq!(parse_service_version("inode-rs 0.3.0\n"), None);
+        assert_eq!(parse_service_version("inode-helper \n"), None);
+        assert_eq!(parse_service_version("inode-helper 1.0.0 bad\n"), None);
         assert_eq!(
             parse_engine_version("inode-rs 0.2.10\n").as_deref(),
             Some("0.2.10")
@@ -1437,14 +1653,19 @@ mod tests {
         let plist = dir.join("helper.plist");
         let binary = dir.join("helper");
         let socket = dir.join("helper.sock");
-        let (hash, _, requirement) = identity_with_hash().unwrap();
+        let paths = DaemonPaths {
+            plist: &plist,
+            binary: &binary,
+            socket: &socket,
+        };
+        let id = peer_identity().unwrap();
         let uid = Uid::effective().as_raw();
 
         let missing =
-            daemon_status_info_at(&plist, &binary, &socket, uid, &hash, &requirement, None);
+            daemon_status_info_at(paths, uid, &id.cdhash, &id.cdhash_requirement, false, None);
         assert_eq!(missing.status, DaemonStatus::NotInstalled);
         assert_eq!(missing.installed_version, None);
-        assert_eq!(missing.target_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(missing.target_version, DAEMON_SERVICE_VERSION);
         assert!(missing.format_report().starts_with("NOT_INSTALLED\n"));
 
         fs::write(&plist, DAEMON_PLIST_CONTENT).unwrap();
@@ -1454,15 +1675,15 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
 
         let installed =
-            daemon_status_info_at(&plist, &binary, &socket, uid, &hash, &requirement, None);
+            daemon_status_info_at(paths, uid, &id.cdhash, &id.cdhash_requirement, false, None);
         assert_eq!(installed.status, DaemonStatus::Installed);
         assert_eq!(
             installed.installed_version.as_deref(),
-            Some(env!("CARGO_PKG_VERSION"))
+            Some(DAEMON_SERVICE_VERSION)
         );
         let report = installed.format_report();
-        assert!(report.contains(&format!("INSTALLED_VERSION {}", env!("CARGO_PKG_VERSION"))));
-        assert!(report.contains(&format!("TARGET_VERSION {}", env!("CARGO_PKG_VERSION"))));
+        assert!(report.contains(&format!("INSTALLED_VERSION {DAEMON_SERVICE_VERSION}")));
+        assert!(report.contains(&format!("TARGET_VERSION {DAEMON_SERVICE_VERSION}")));
 
         drop(listener);
         let _ = fs::remove_dir_all(&dir);
@@ -1506,7 +1727,7 @@ mod tests {
 
         // Two sequential probes succeed and the socket remains intact while idle exits.
         for _ in 0..2 {
-            let stream = connect_daemon_socket(&sock, uid, None, &stop).unwrap();
+            let stream = connect_daemon_socket(&sock, uid, None, None, &stop).unwrap();
             drop(stream);
         }
         server.join().unwrap().unwrap();
@@ -1523,7 +1744,7 @@ mod tests {
                 Duration::from_millis(200),
             )
         });
-        let err = connect_daemon_socket(&sock, uid, None, &stop).unwrap_err();
+        let err = connect_daemon_socket(&sock, uid, None, None, &stop).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         reject_server.join().unwrap().unwrap();
 

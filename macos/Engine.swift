@@ -30,8 +30,14 @@ final class Engine: ObservableObject {
   var message: String { status?.text ?? "" }
   @Published private(set) var problem = false
   var active: Bool { running || awaitingReconnect }
+  var isNetworkSatisfied: Bool { networkSatisfied }
+  var reconnectOnNetworkChange = true
+  var reconnectOnWake = true
   var changed: (() -> Void)?
   var onFinish: (() -> Void)?
+  var onSessionOnline: (() -> Void)?
+  var onSessionUnexpectedDrop: (() -> Void)?
+  var onSessionDisconnected: (() -> Void)?
   private var process: Process?
   private var input: FileHandle?
   private var activity: NSObjectProtocol?
@@ -68,6 +74,7 @@ final class Engine: ObservableObject {
   private var networkSatisfied = true
   private var lastNetworkSignature: String?
   private var waitingForKeychainUnlock = false
+  private var notifiedDropForSession = false
   private var previousSessionEntries: [ConnectionLog.Entry] = []
   private var isRealConnectionLog = false
   private var persistLastLog: ((Data) -> Void)?
@@ -101,10 +108,14 @@ final class Engine: ObservableObject {
   }
 
   func configureAutoReconnect(
-    store: ProfileStore, authorization: TunnelAuthorization, records: LocalConfig = LocalConfig()
+    store: ProfileStore, authorization: TunnelAuthorization, keychain: KeychainAuthorization,
+    records: LocalConfig = LocalConfig()
   ) {
     autoReconnectHooks = AutoReconnectHooks(
-      password: { try store.password(for: $0) },
+      password: {
+        guard keychain.isAuthorized else { return "" }
+        return try store.password(for: $0)
+      },
       fingerprint: { try records.fingerprint(for: $0) },
       useDaemon: { authorization.useDaemon },
       launchCheck: { [weak self] profile in
@@ -205,6 +216,8 @@ final class Engine: ObservableObject {
       "CERT_LIFETIME": AppMessage("engine.error.certificateLifetime"),
       "TRUST": AppMessage("engine.error.trust"), "PROTOCOL": AppMessage("engine.error.protocol"),
       "AUTH": AppMessage("engine.error.auth"), "INVALID": AppMessage("engine.error.invalid"),
+      "KEY_PASS": AppMessage("ovpn.keyPasswordFailed"),
+      "CHALLENGE": AppMessage("ovpn.challengeRequired"),
       "HANDSHAKE_FAILED": AppMessage("engine.error.handshake"),
       "DEVICE": AppMessage("engine.error.device"),
       "ROUTE_CONFLICT": AppMessage("engine.error.routeConflict"),
@@ -318,6 +331,7 @@ final class Engine: ObservableObject {
         username: profile.username, checkOnly: checkOnly,
         previous: realConnection ? previousSessionEntries : [])
       isRealConnectionLog = realConnection
+      notifiedDropForSession = false
     }
     if let reason = profile.validationError {
       if preserveLog {
@@ -363,6 +377,7 @@ final class Engine: ObservableObject {
       username: request.username, checkOnly: checkOnly, openVPN: true,
       previous: checkOnly ? [] : previousSessionEntries)
     isRealConnectionLog = !checkOnly
+    notifiedDropForSession = false
     spawn(request, command: checkOnly ? "__ovpn-check" : "__ovpn", checkOnly: checkOnly)
   }
 
@@ -533,14 +548,23 @@ final class Engine: ObservableObject {
         autoReconnectTask = nil
         autoReconnectDelay = autoReconnectBaseDelay
         waitingForKeychainUnlock = false
+        notifiedDropForSession = false
         notice()
         snapshotRealConnectionLog()
       }
+      let wasOnline = state == "ONLINE"
       if line == "RECONNECTING" {
         snapshotRealConnectionLog()
       }
       state = line
       connectedAt = online ? Date() : nil
+      if line == "ONLINE" && isRealConnectionLog {
+        onSessionOnline?()
+      } else if line == "RECONNECTING" && wasOnline && isRealConnectionLog && !notifiedDropForSession
+      {
+        notifiedDropForSession = true
+        onSessionUnexpectedDrop?()
+      }
     }
     changed?()
   }
@@ -553,6 +577,12 @@ final class Engine: ObservableObject {
 
   func handleDidWake() {
     isAsleep = false
+    guard reconnectOnWake else {
+      if awaitingReconnect {
+        cancelAutoReconnect(disconnectedNotice: true)
+      }
+      return
+    }
     if running {
       notifyWake()
     } else if awaitingReconnect {
@@ -575,6 +605,11 @@ final class Engine: ObservableObject {
     let changed = lastNetworkSignature != nil && lastNetworkSignature != signature
     networkSatisfied = satisfied
     lastNetworkSignature = signature
+    if running && !isCheckOnly && !isVerifyOnly && !isAsleep && satisfied && changed
+      && reconnectOnNetworkChange
+    {
+      notifyWake()
+    }
     guard awaitingReconnect && !running && !isAsleep else { return }
     if !satisfied {
       autoReconnectTask?.cancel()
@@ -612,6 +647,7 @@ final class Engine: ObservableObject {
         notice(AppMessage("engine.disconnected"))
       }
       snapshotRealConnectionLog()
+      if isRealConnectionLog { onSessionDisconnected?() }
       changed?()
     }
   }
@@ -826,6 +862,10 @@ final class Engine: ObservableObject {
           autoReconnectDelay = autoReconnectBaseDelay
           log.markRestoring()
           log.add(AppMessage("log.reauthenticating"))
+          if isRealConnectionLog && !notifiedDropForSession {
+            notifiedDropForSession = true
+            onSessionUnexpectedDrop?()
+          }
         } else {
           log.markRestoring()
           autoReconnectDelay = min(autoReconnectDelay * 2, autoReconnectMaxDelay)
@@ -862,7 +902,16 @@ final class Engine: ObservableObject {
         cancelled ? AppMessage("engine.disconnected") : AppMessage("engine.error.exited"),
         error: !cancelled)
     }
-    if isRealConnectionLog { snapshotRealConnectionLog() }
+    if isRealConnectionLog {
+      snapshotRealConnectionLog()
+      if !cancelled && hadConnected && !notifiedDropForSession {
+        notifiedDropForSession = true
+        onSessionUnexpectedDrop?()
+      }
+      if cancelled || hadConnected {
+        onSessionDisconnected?()
+      }
+    }
     changed?()
     let callback = onFinish
     onFinish = nil

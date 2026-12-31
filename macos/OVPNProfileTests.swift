@@ -64,7 +64,17 @@
       precondition(many.requiresCredentials)
       try fixture(base)
       let defaults = try OVPNProfile.inspect(file)
-      precondition(defaults.remote == "127.0.0.1:1194" && defaults.transport == "UDP")
+      precondition(
+        defaults.remote == "127.0.0.1:1194" && defaults.transport == "UDP"
+          && defaults.tlsVersionMin == nil)
+      try fixture(base + "tls-version-min 1.2 or-highest\n")
+      let withTLS = try OVPNProfile.inspect(file)
+      precondition(withTLS.tlsVersionMin == "1.2")
+      try fixture(base + "tls-version-min 1.0\n")
+      let withTLS10 = try OVPNProfile.inspect(file)
+      precondition(withTLS10.tlsVersionMin == "1.0")
+      try fixture(base + "tls-version-min 9.9\n")
+      try reject(file, .invalid)
 
       for directive in [
         "config other.ovpn", "--config \"other.ovpn\"", "script-security 2", "up example",
@@ -74,9 +84,11 @@
         "setenv opt up example", "tls-verify example", "tls-crypt-v2-verify example",
         "key other.key", "ignore-unknown-option up", "provider example", "cd .",
         "<auth-user-pass>\nplaceholder\nplaceholder\n</auth-user-pass>", "ca ca.pem",
-        "remote-cert-tls client", "verify-client-cert none", "peer-fingerprint AA:BB",
-        "cipher none", "auth none", "data-ciphers AES-256-GCM:none", "<connection>",
-        "rport 1195", "--rport 1195", "fragment 1300", "persist-remote-ip",
+        "remote-cert-tls client", "ns-cert-type client", "verify-client-cert none",
+        "peer-fingerprint AA:BB", "cipher none", "auth none", "data-ciphers AES-256-GCM:none",
+        "comp-lzo yes", "compress lz4-v2", "allow-compression yes",
+        "tls-cert-profile insecure", "<connection>\nup bad\n</connection>",
+        "rport 1195", "--rport 1195", "fragment 1300",
       ] {
         try fixture(base + directive)
         try reject(file, .unsafe)
@@ -86,6 +98,7 @@
         base + "remote 300.0.0.1", base + "remote x@y", base + "remote \"bad",
         base + "<ca>\n</cert>", base + "<key>\nfixture", base + "remote example\0.org",
         base + "<ca>\n</ca>extra\nup example\n</ca>", base + "verb 0\rup example",
+        base + "<connection>\nproto tcp-client\n</connection>",
       ] {
         try fixture(malformed)
         try reject(file, .invalid)
@@ -95,13 +108,66 @@
         base + "<cert>\nfixture\n</cert>", base + "<key>\nfixture\n</key>",
         base.replacingOccurrences(of: "client\n", with: ""),
         base.replacingOccurrences(of: "dev tun\n", with: ""),
-        base.replacingOccurrences(of: "remote-cert-tls server\n", with: ""),
         base.replacingOccurrences(of: "auth-user-pass\n", with: ""),
         base.replacingOccurrences(of: "<ca>\nfixture\n</ca>\n", with: ""),
       ] {
         try fixture(unsupported)
         try reject(file, .unsupported)
       }
+      // Common real-world directives, legacy CA-only profiles, <connection>, OTP, and encrypted keys.
+      try fixture(
+        """
+        client
+        tls-client
+        dev tun
+        ns-cert-type server
+        mute-replay-warnings
+        persist-remote-ip
+        block-outside-dns
+        comp-lzo no
+        compress stub-v2
+        allow-compression no
+        tls-cert-profile legacy
+        dhcp-option DNS 10.0.0.53
+        setenv CLIENT_CERT 0
+        setenv opt block-outside-dns
+        setenv UV_ID 0123456789abcdef0123456789abcdef
+        setenv UV_NAME sample-node-01
+        push-peer-info
+        max-routes 1000
+        static-challenge "Enter Google Authenticator OTP" 1
+        auth-user-pass
+        <connection>
+        remote primary.example.org 443 tcp-client
+        connect-timeout 15
+        </connection>
+        <connection>
+        remote backup.example.org 1194 udp
+        </connection>
+        <ca>
+        fixture
+        </ca>
+        <cert>
+        fixture
+        </cert>
+        <key>
+        -----BEGIN ENCRYPTED PRIVATE KEY-----
+        fixture
+        -----END ENCRYPTED PRIVATE KEY-----
+        </key>
+        <tls-crypt>
+        fixture
+        </tls-crypt>
+        """)
+      let rich = try OVPNProfile.inspect(file)
+      precondition(
+        rich.remote == "primary.example.org:443" && rich.transport == "TCP"
+          && rich.remoteCount == 2 && rich.requiresCredentials && rich.hasClientCertificate
+          && rich.requiresPrivateKeyPassword && rich.hasTLSControlKey
+          && rich.staticChallengePrompt == "Enter Google Authenticator OTP")
+      // Legacy profile without remote-cert-tls (CA-only) is accepted.
+      try fixture(base.replacingOccurrences(of: "remote-cert-tls server\n", with: ""))
+      _ = try OVPNProfile.inspect(file)
       for directive in [
         "redirect-gateway def1", "redirect-private", "route-ipv6 ::/0", "ifconfig-ipv6 ::1",
         "proto udp6", "remote 2001:db8::1 9443 tcp6-client", "route 0.0.0.0 0.0.0.0",
@@ -143,7 +209,9 @@
       let suite = "ovpn-tests-" + UUID().uuidString
       let prefs = UserDefaults(suiteName: suite)!
       defer { prefs.removePersistentDomain(forName: suite) }
-      let item = OpenVPN(defaults: prefs)
+      let managedDir = file.deletingLastPathComponent().appending(
+        path: "managed-ovpn-\(UUID().uuidString)")
+      let item = OpenVPN(defaults: prefs, profilesDirectory: managedDir)
       precondition(!item.selected && item.reconnect && item.current == nil && item.name.isEmpty)
       var changes = 0
       item.changed = { changes += 1 }
@@ -161,6 +229,15 @@
       try item.commitImport(first)
       precondition(item.current?.requiresCredentials == true && item.name == "sample")
       precondition(item.profiles.count == 1)
+      let managedPath = item.currentItem!.path
+      let managedURL = URL(fileURLWithPath: managedPath, isDirectory: false)
+      precondition(
+        managedPath != file.path
+          && managedURL.deletingLastPathComponent().standardizedFileURL.path
+            == managedDir.standardizedFileURL.path
+          && managedURL.lastPathComponent == "sample.ovpn")
+      let attrs = try FileManager.default.attributesOfItem(atPath: managedPath)
+      precondition((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
       do {
         _ = try item.request()
         preconditionFailure()
@@ -180,25 +257,28 @@
       let domain = prefs.persistentDomain(forName: suite)!
       precondition(
         Set(domain.keys) == [
-          "VPNProtocol", "OpenVPNProfiles.v1", "OpenVPNSelectedProfile.v1", "OpenVPNReconnect",
+          "VPNProtocol", "OpenVPNProfiles.v1", "OpenVPNSelectedProfile.v1",
         ])
       let data = domain["OpenVPNProfiles.v1"] as! Data
       let savedEntries =
         try PropertyListSerialization.propertyList(from: data, format: nil) as! [[String: Any]]
       precondition(savedEntries.count == 1)
       let reference = savedEntries[0]
-      precondition(Set(reference.keys) == ["id", "name", "path", "digest"])
+      precondition(Set(reference.keys) == ["id", "name", "path", "digest", "reconnect"])
       precondition(
-        reference["path"] as? String == file.path && (reference["digest"] as? Data)?.count == 32
-          && reference["name"] as? String == "sample")
+        reference["path"] as? String == managedPath && (reference["digest"] as? Data)?.count == 32
+          && reference["name"] as? String == "sample" && reference["reconnect"] as? Bool == false)
       for value in [user, secret, marker, original] {
         precondition(data.range(of: Data(value.utf8)) == nil)
       }
-      let restored = OpenVPN(defaults: prefs)
+      // Modifying or deleting the original external file does not affect the managed copy.
+      try Data((original + "# external edit").utf8).write(to: file)
+      let restored = OpenVPN(defaults: prefs, profilesDirectory: managedDir)
       precondition(
         !restored.reconnect && restored.selected && restored.current?.remote == "127.0.0.1:1194")
       precondition(
         restored.username.isEmpty && restored.password.isEmpty && restored.restoreError == nil)
+      try Data(original.utf8).write(to: file)
 
       let replacement = file.deletingLastPathComponent().appending(path: "next.ovpn")
       let updated = original.replacingOccurrences(of: "127.0.0.1", with: "vpn.example")
@@ -251,23 +331,30 @@
       let switched = try item.prepareImport(file)
       item.selectProtocol(false)
       try rejectCommit(switched)
-      precondition(item.password.isEmpty && !OpenVPN(defaults: prefs).selected)
+      precondition(item.password.isEmpty && !OpenVPN(defaults: prefs, profilesDirectory: managedDir).selected)
       item.selectProtocol(true)
       item.password = secret
-      try Data((original + "# modified").utf8).write(to: file)
+      // Editing the managed copy directly blocks connect until explicitly reloaded,
+      // while keeping the profile entry available for one-click reload.
+      try Data((original + "# edited in place\n").utf8).write(to: managedURL)
       do {
         _ = try item.request()
         preconditionFailure()
       } catch OVPNProfile.Failure.changed {}
-      precondition(item.password.isEmpty && item.current == nil && item.restoreError != nil)
-      try item.commitImport(item.prepareImport(file))
-      try Data(original.utf8).write(to: file)
-      let rejected = OpenVPN(defaults: prefs)
+      precondition(item.password.isEmpty && item.current != nil && item.restoreError != nil)
+      // Reloading the managed copy updates its digest in place without creating a duplicate file.
+      let countBeforeReload = item.profiles.count
+      try item.commitImport(item.prepareImport(managedURL))
+      precondition(item.profiles.count == countBeforeReload && item.currentItem?.path == managedPath)
+      // A tampered managed copy is rejected on cold relaunch.
+      try Data(original.utf8).write(to: managedURL)
+      let rejected = OpenVPN(defaults: prefs, profilesDirectory: managedDir)
       precondition(rejected.current == nil && rejected.restoreError?.key == "ovpnData.changed")
+      // Reload cert-only content into the managed copy.
       let certOnly = original.replacingOccurrences(of: "auth-user-pass\n", with: "")
-      try Data(certOnly.utf8).write(to: file)
+      try Data(certOnly.utf8).write(to: managedURL)
       item.password = secret
-      let certificate = try item.prepareImport(file)
+      let certificate = try item.prepareImport(managedURL)
       precondition(item.password == secret)
       try item.commitImport(certificate)
       precondition(certificate.request.config.isEmpty)
@@ -288,15 +375,28 @@
       try rejectCommit(forgotten)
       precondition(
         item.current == nil && item.username.isEmpty && item.password.isEmpty && item.name.isEmpty)
+      // Forgetting removes the managed copy while keeping the original external file intact.
       precondition(
-        OpenVPN(defaults: prefs).current == nil && FileManager.default.fileExists(atPath: file.path)
-      )
+        !FileManager.default.fileExists(atPath: managedPath)
+          && FileManager.default.fileExists(atPath: file.path))
+      precondition(OpenVPN(defaults: prefs, profilesDirectory: managedDir).current == nil)
 
-      // Multi-profile OpenVPN import, switching, renaming, and selective deletion.
+      // Multi-profile OpenVPN import (including same-filename deduplication), switching, renaming, and deletion.
       try Data(original.utf8).write(to: file)
       try Data(updated.utf8).write(to: replacement)
       try item.commitImport(item.prepareImport(file))
       let firstID = item.selectedProfileID!
+      let firstManagedPath = item.currentItem!.path
+      try item.commitImport(item.prepareImport(file))
+      let duplicateID = item.selectedProfileID!
+      let duplicateManagedPath = item.currentItem!.path
+      precondition(
+        duplicateID != firstID && duplicateManagedPath != firstManagedPath
+          && URL(fileURLWithPath: duplicateManagedPath).lastPathComponent == "sample-2.ovpn")
+      item.forget(id: duplicateID)
+      precondition(
+        !FileManager.default.fileExists(atPath: duplicateManagedPath)
+          && FileManager.default.fileExists(atPath: firstManagedPath))
       try item.commitImport(item.prepareImport(replacement))
       let secondID = item.selectedProfileID!
       precondition(firstID != secondID && item.profiles.count == 2)
@@ -312,14 +412,15 @@
       }
       item.selectProfile(id: firstID)
       precondition(item.name == "Office OVPN" && item.current?.remote == "127.0.0.1:1194")
-      let reloadedMulti = OpenVPN(defaults: prefs)
+      let reloadedMulti = OpenVPN(defaults: prefs, profilesDirectory: managedDir)
       precondition(reloadedMulti.profiles.count == 2)
       precondition(reloadedMulti.selectedProfileID == firstID && !reloadedMulti.useManual)
       precondition(reloadedMulti.name == "Office OVPN" && reloadedMulti.manualTitle == "Custom Manual")
       reloadedMulti.forget(id: firstID)
       precondition(
         reloadedMulti.profiles.count == 1 && reloadedMulti.selectedProfileID == secondID
-          && reloadedMulti.name == "Backup OVPN")
+          && reloadedMulti.name == "Backup OVPN"
+          && !FileManager.default.fileExists(atPath: firstManagedPath))
 
       // OpenVPN saved username & Keychain password isolation/cleanup tests.
       final class MockVault: ProfileVault {
@@ -338,10 +439,14 @@
       let credSuite = "ovpn-cred-tests-" + UUID().uuidString
       let credPrefs = UserDefaults(suiteName: credSuite)!
       defer { credPrefs.removePersistentDomain(forName: credSuite) }
+      let credManagedDir = file.deletingLastPathComponent().appending(
+        path: "managed-cred-\(UUID().uuidString)")
       let mockVault = MockVault()
-      let withCreds = OpenVPN(defaults: credPrefs, vault: mockVault)
+      let withCreds = OpenVPN(
+        defaults: credPrefs, vault: mockVault, profilesDirectory: credManagedDir)
       try withCreds.commitImport(withCreds.prepareImport(file))
       let importedID = withCreds.selectedProfileID!
+      let importedManagedURL = URL(fileURLWithPath: withCreds.currentItem!.path, isDirectory: false)
       let ovpnSecret = "ovpn-secret-" + UUID().uuidString
       withCreds.username = "alice"
       withCreds.password = ovpnSecret
@@ -352,24 +457,105 @@
       // Password never enters UserDefaults.
       let rawStored = credPrefs.data(forKey: "OpenVPNProfiles.v1")!
       precondition(rawStored.range(of: Data(ovpnSecret.utf8)) == nil)
-      let reloadedCreds = OpenVPN(defaults: credPrefs, vault: mockVault)
+      let reloadedCreds = OpenVPN(
+        defaults: credPrefs, vault: mockVault, profilesDirectory: credManagedDir)
       precondition(
         reloadedCreds.username == "alice" && reloadedCreds.saveUsername
           && reloadedCreds.savePassword)
       let loadedSecret = try reloadedCreds.loadSavedPassword()
       precondition(loadedSecret == ovpnSecret)
-      // Modifying the .ovpn file invalidates and deletes the stored Keychain entry.
-      try Data((original + "# changed\n").utf8).write(to: file)
-      try reloadedCreds.commitImport(reloadedCreds.prepareImport(file))
-      precondition(!reloadedCreds.savePassword && mockVault.entries[importedID] == nil)
-      // Re-saving and forgetting removes Keychain entry cleanly.
+      // Manual OpenVPN defaults to TCP + auto TLS; explicit changes & per-profile options persist cleanly.
+      precondition(reloadedCreds.manual.tcp && reloadedCreds.manual.tlsVersion == .auto)
+      reloadedCreds.setManualTransport(tcp: false)
+      reloadedCreds.setManualTLSVersion(.tls13)
+      reloadedCreds.setManualAuthMethod(.certificateAndCredentials)
+      var manualAdv = OpenVPNAdvancedOptions()
+      manualAdv.connectTimeout = 60
+      manualAdv.tlsCertProfile = .legacy
+      manualAdv.enableLegacyAlgorithms = true
+      manualAdv.proxy = OpenVPNProxyConfig(
+        enabled: true, host: "192.0.2.10", port: "8080", username: "proxyuser")
+      reloadedCreds.updateManualProtocolSettings(
+        serverCertName: "vpn.corp.local",
+        tlsControlMode: .tlsCrypt,
+        tlsKeyDirection: .one,
+        cipher: .aes256gcm,
+        authDigest: .sha256,
+        mtu: 1380,
+        keepaliveInterval: 10,
+        keepaliveTimeout: 60,
+        advanced: manualAdv)
+      // Imported profiles default to verifying their embedded CA / peer-fingerprint.
+      let defaultImportedReq = try reloadedCreds.request(checkOnly: true)
+      precondition(
+        reloadedCreds.currentItem?.options.serverVerification == .caCertificate
+          && defaultImportedReq.disableServerCertVerify == false)
+      var importedAdv = OpenVPNAdvancedOptions.importedDefault
+      importedAdv.protoOverride = .tcp
+      importedAdv.connectTimeout = 30
+      reloadedCreds.setImportedOptions(importedAdv, for: importedID)
+      reloadedCreds.setReconnect(false, for: importedID)
+      reloadedCreds.setReconnect(true, for: nil)
+      let manualReloaded = OpenVPN(
+        defaults: credPrefs, vault: mockVault, profilesDirectory: credManagedDir)
+      precondition(
+        !manualReloaded.manual.tcp && manualReloaded.manual.tlsVersion == .tls13
+          && manualReloaded.manual.authMethod == .certificateAndCredentials
+          && manualReloaded.manual.serverCertName == "vpn.corp.local"
+          && manualReloaded.manual.tlsControlMode == .tlsCrypt
+          && manualReloaded.manual.cipher == .aes256gcm
+          && manualReloaded.manual.authDigest == .sha256
+          && manualReloaded.manual.mtu == 1380
+          && manualReloaded.manual.keepaliveInterval == 10
+          && manualReloaded.manual.keepaliveTimeout == 60
+          && manualReloaded.manual.advanced == manualAdv
+          && manualReloaded.manualReconnect
+          && manualReloaded.currentItem?.reconnect == false
+          && manualReloaded.currentItem?.effectiveTransport == "TCP"
+          && manualReloaded.currentItem?.options == importedAdv)
+      // Switching imported profile verification mode clears and isolates the Keychain password.
+      var disabledImported = importedAdv
+      disabledImported.serverVerification = .disabled
+      reloadedCreds.setImportedOptions(disabledImported, for: importedID)
+      let disabledImportedReq = try reloadedCreds.request(checkOnly: true)
+      precondition(
+        !reloadedCreds.savePassword && mockVault.entries[importedID] == nil
+          && disabledImportedReq.disableServerCertVerify == true)
+      // Reloading a non-active imported profile with selectAfterImport: false preserves selection.
+      reloadedCreds.setManual(true)
+      try Data((original + "# changed\n").utf8).write(to: importedManagedURL)
+      try reloadedCreds.commitImport(
+        reloadedCreds.prepareImport(importedManagedURL, options: disabledImported),
+        selectAfterImport: false)
+      precondition(reloadedCreds.useManual)
+      reloadedCreds.selectProfile(id: importedID)
+      // Modifying & reloading the managed .ovpn file invalidates and deletes any stored Keychain entry.
       reloadedCreds.username = "bob"
       reloadedCreds.password = ovpnSecret
       reloadedCreds.savePassword = true
       try reloadedCreds.saveCredentials()
       precondition(mockVault.entries[importedID] != nil)
+      try Data((original + "# changed-again\n").utf8).write(to: importedManagedURL)
+      try reloadedCreds.commitImport(reloadedCreds.prepareImport(importedManagedURL))
+      precondition(!reloadedCreds.savePassword && mockVault.entries[importedID] == nil)
+      // Re-saving and forgetting removes both Keychain entry and managed file cleanly.
+      reloadedCreds.username = "bob"
+      reloadedCreds.password = ovpnSecret
+      reloadedCreds.savePassword = true
+      try reloadedCreds.saveCredentials()
+      precondition(mockVault.entries[importedID] != nil)
+      // Reveal target selects the existing .ovpn file, falls back to its directory, or returns nil.
+      precondition(OpenVPN.revealTarget(forPath: importedManagedURL.path) == .file(importedManagedURL))
+      let missingInDir = importedManagedURL.deletingLastPathComponent().appending(path: "removed.ovpn")
+      precondition(
+        OpenVPN.revealTarget(forPath: missingInDir.path)
+          == .directory(importedManagedURL.deletingLastPathComponent()))
+      precondition(OpenVPN.revealTarget(forPath: "/nonexistent-\(UUID().uuidString)/a.ovpn") == nil)
+      precondition(OpenVPN.revealTarget(forPath: "relative/a.ovpn") == nil)
       reloadedCreds.forget(id: importedID)
-      precondition(mockVault.entries[importedID] == nil)
+      precondition(
+        mockVault.entries[importedID] == nil
+          && !FileManager.default.fileExists(atPath: importedManagedURL.path))
     }
   }
 #endif

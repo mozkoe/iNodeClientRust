@@ -1,6 +1,6 @@
 [package]
 name = "inode-client-rust"
-version = "0.2.11"
+version = "0.3.0"
 license = "BSD-2-Clause"
 edition = "2024"
 description = "Native Apple Silicon client for H3C SSL VPN over TLS"
